@@ -179,7 +179,11 @@ mod tests {
         // Verified independently: sha1("my-keymy-secret1700000000")
         let mut expected = Sha1::new();
         expected.update(b"my-keymy-secret1700000000");
-        let expected_hex = format!("{:x}", expected.finalize());
+        let expected_hex: String = expected
+            .finalize()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
         assert_eq!(hash, expected_hex);
     }
 
