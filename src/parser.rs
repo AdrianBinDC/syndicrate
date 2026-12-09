@@ -37,10 +37,11 @@ pub fn parse_feed(bytes: &[u8]) -> Result<ParsedFeed> {
         .map(|l| l.href.clone())
         .filter(|s| !s.is_empty());
 
+    let fallback_durations = extract_itunes_durations_by_item(bytes);
     let mut has_audio = false;
     let mut items = Vec::with_capacity(feed.entries.len());
 
-    for entry in feed.entries {
+    for (idx, entry) in feed.entries.into_iter().enumerate() {
         let entry_title = entry
             .title
             .map(|t| clean_text(&t.content, 500))
@@ -58,7 +59,8 @@ pub fn parse_feed(bytes: &[u8]) -> Result<ParsedFeed> {
         let author = entry
             .authors
             .first()
-            .map(|p| clean_text(&p.name, 200))
+            .and_then(|p| p.name.as_deref())
+            .map(|name| clean_text(name, 200))
             .filter(|s| !s.is_empty());
 
         let summary = entry
@@ -72,11 +74,17 @@ pub fn parse_feed(bytes: &[u8]) -> Result<ParsedFeed> {
             .map(|b| clean_text(&b, MAX_CONTENT_CHARS))
             .filter(|s| !s.is_empty());
 
-        let published_at = entry.published.or(entry.updated).map(|dt| dt.timestamp());
+        let published_at = entry
+            .published
+            .or(entry.updated)
+            .map(|dt| dt.timestamp().as_second());
 
-        let (audio_url, audio_mime, duration_secs) = extract_audio(&entry.media);
+        let (audio_url, audio_mime, mut duration_secs) = extract_audio(&entry.media);
         if audio_url.is_some() {
             has_audio = true;
+            if duration_secs.is_none() {
+                duration_secs = fallback_durations.get(idx).copied().flatten();
+            }
         }
 
         let guid = if !entry.id.trim().is_empty() {
@@ -130,6 +138,10 @@ pub fn parse_feed(bytes: &[u8]) -> Result<ParsedFeed> {
 fn extract_audio(
     media: &[feed_rs::model::MediaObject],
 ) -> (Option<String>, Option<String>, Option<u64>) {
+    let fallback_duration = media
+        .iter()
+        .find_map(|obj| obj.duration.map(|d| d.as_secs()));
+
     for obj in media {
         let obj_duration = obj.duration.map(|d| d.as_secs());
         for content in &obj.content {
@@ -148,13 +160,74 @@ fn extract_audio(
             if is_audio {
                 if let Some(url) = &content.url {
                     let mime = content.content_type.as_ref().map(|ct| ct.to_string());
-                    let dur = content.duration.map(|d| d.as_secs()).or(obj_duration);
+                    let dur = content
+                        .duration
+                        .map(|d| d.as_secs())
+                        .or(obj_duration)
+                        .or(fallback_duration);
                     return (Some(url.to_string()), mime, dur);
                 }
             }
         }
     }
     (None, None, None)
+}
+
+/// Workaround for `feed-rs` 3.x dropping `<itunes:duration>` when an RSS `<item>` lacks
+/// `<itunes:title>` / `<itunes:summary>`: extract `<itunes:duration>` per `<item>` block.
+fn extract_itunes_durations_by_item(bytes: &[u8]) -> Vec<Option<u64>> {
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return Vec::new();
+    };
+    let lower = text.to_ascii_lowercase();
+    let mut durations = Vec::new();
+    let mut cursor = 0usize;
+    while let Some(rel_start) = lower[cursor..].find("<item") {
+        let item_start = cursor + rel_start;
+        // Verify tag boundary (`<item>` or `<item ...>`)
+        let after = lower.as_bytes().get(item_start + 5).copied();
+        if !matches!(after, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+            cursor = item_start + 5;
+            continue;
+        }
+        let Some(rel_end) = lower[item_start..].find("</item>") else {
+            break;
+        };
+        let item_end = item_start + rel_end;
+        let slice_lower = &lower[item_start..item_end];
+        let slice_orig = &text[item_start..item_end];
+        let dur = slice_lower.find("<itunes:duration").and_then(|d_start| {
+            let open_end = slice_lower[d_start..].find('>')? + d_start + 1;
+            let close_start = slice_lower[open_end..].find("</itunes:duration>")? + open_end;
+            parse_itunes_duration(&slice_orig[open_end..close_start])
+        });
+        durations.push(dur);
+        cursor = item_end + "</item>".len();
+    }
+    durations
+}
+
+fn parse_itunes_duration(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(secs);
+    }
+    let parts: Vec<u64> = trimmed
+        .split(':')
+        .map(|p| p.trim().parse::<u64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    match parts.as_slice() {
+        [m, s] => Some(m.saturating_mul(60).saturating_add(*s)),
+        [h, m, s] => Some(
+            h.saturating_mul(3_600)
+                .saturating_add(m.saturating_mul(60))
+                .saturating_add(*s),
+        ),
+        _ => None,
+    }
 }
 
 /// Strip HTML markup, decode common entities, normalize whitespace, and truncate cleanly.
