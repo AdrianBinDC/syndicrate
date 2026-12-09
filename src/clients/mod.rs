@@ -60,6 +60,54 @@ pub struct PodcastSearchResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PodcastTranscript {
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PodcastPerson {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub href: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub img: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PodcastFeedLookup {
+    pub podcastindex_id: u64,
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub site_url: Option<String>,
+    pub author: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PodcastEpisode {
+    pub guid: String,
+    pub title: String,
+    pub link: Option<String>,
+    pub author: Option<String>,
+    pub summary: Option<String>,
+    pub content_text: Option<String>,
+    pub published_at: Option<i64>,
+    pub audio_url: Option<String>,
+    pub audio_mime: Option<String>,
+    pub duration_secs: Option<u64>,
+    pub chapters_url: Option<String>,
+    pub transcripts: Vec<PodcastTranscript>,
+    pub persons: Vec<PodcastPerson>,
+    pub season: Option<u64>,
+    pub episode_number: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PodcastSearchResponse {
     pub provider: String,
     pub fallback_used: bool,
@@ -69,6 +117,26 @@ pub struct PodcastSearchResponse {
 #[async_trait]
 pub trait PodcastDirectory: Send + Sync {
     async fn search(&self, query: &str, max_results: usize) -> Result<PodcastSearchResponse>;
+
+    /// Whether this directory supports feed metadata & episode lookup (`/podcasts/byfeedurl`, `/episodes/byfeedid`).
+    fn supports_episode_lookup(&self) -> bool {
+        false
+    }
+
+    /// Look up podcast metadata by RSS feed URL. Returns `Ok(None)` if not indexed.
+    async fn lookup_feed_by_url(&self, _url: &str) -> Result<Option<PodcastFeedLookup>> {
+        Ok(None)
+    }
+
+    /// Fetch recent episodes by PodcastIndex feed ID (including Podcasting 2.0 metadata).
+    async fn fetch_episodes_by_feed_id(
+        &self,
+        _feed_id: u64,
+        _since: Option<i64>,
+        _max: usize,
+    ) -> Result<Vec<PodcastEpisode>> {
+        Ok(Vec::new())
+    }
 }
 
 /// Podcast directory that tries PodcastIndex first and falls back to Apple iTunes Search API.
@@ -127,5 +195,38 @@ impl PodcastDirectory for FallbackPodcastDirectory {
         resp.fallback_used = true;
         self.telemetry.record_provider_call("apple");
         Ok(resp)
+    }
+
+    fn supports_episode_lookup(&self) -> bool {
+        self.primary
+            .as_ref()
+            .is_some_and(|p| p.supports_episode_lookup())
+    }
+
+    async fn lookup_feed_by_url(&self, url: &str) -> Result<Option<PodcastFeedLookup>> {
+        let Some(primary) = &self.primary else {
+            return Ok(None);
+        };
+        let res = primary.lookup_feed_by_url(url).await;
+        if res.is_ok() {
+            self.telemetry.record_provider_call("podcastindex");
+        }
+        res
+    }
+
+    async fn fetch_episodes_by_feed_id(
+        &self,
+        feed_id: u64,
+        since: Option<i64>,
+        max: usize,
+    ) -> Result<Vec<PodcastEpisode>> {
+        let Some(primary) = &self.primary else {
+            return Ok(Vec::new());
+        };
+        let res = primary.fetch_episodes_by_feed_id(feed_id, since, max).await;
+        if res.is_ok() {
+            self.telemetry.record_provider_call("podcastindex");
+        }
+        res
     }
 }

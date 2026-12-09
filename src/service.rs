@@ -10,8 +10,8 @@ use crate::error::{Result, SyndicrateError};
 use crate::parser::parse_feed;
 use crate::security::{hash_identifier, redact_url, validate_feed_url};
 use crate::store::{
-    CreateFeedInput, DigestItem, FeedRecord, FetchMetadataUpdate, ItemRecord, PurgeSummary, Store,
-    UpdateFeedPatch,
+    CreateFeedInput, DigestItem, FeedRecord, FetchMetadataUpdate, ItemRecord, NewItem,
+    PurgeSummary, Store, UpdateFeedPatch,
 };
 use crate::telemetry::{Telemetry, TelemetrySnapshot};
 
@@ -463,8 +463,130 @@ impl SyndicrateService {
         Ok(self.telemetry.snapshot(Some(counts)))
     }
 
+    async fn try_refresh_via_podcastindex(&self, feed: &FeedRecord) -> Option<RefreshOutcome> {
+        if !self.directory.supports_episode_lookup() {
+            return None;
+        }
+        // Skip PodcastIndex for feeds already confirmed to be non-podcasts (e.g. Atom/JSON blogs).
+        if feed.podcastindex_id.is_none()
+            && feed.last_fetched_at.is_some()
+            && feed.feed_type != "podcast"
+        {
+            return None;
+        }
+
+        let (podcastindex_id, lookup_meta) = if let Some(pi_id) = feed.podcastindex_id {
+            (pi_id, None)
+        } else {
+            match self.directory.lookup_feed_by_url(&feed.url).await {
+                Ok(Some(meta)) => (meta.podcastindex_id, Some(meta)),
+                Ok(None) => return None,
+                Err(err) => {
+                    warn!(
+                        feed_id = feed.id,
+                        error = %err,
+                        "podcastindex feed lookup failed; falling back to direct RSS fetch"
+                    );
+                    return None;
+                }
+            }
+        };
+
+        let episodes = match self
+            .directory
+            .fetch_episodes_by_feed_id(podcastindex_id, None, 100)
+            .await
+        {
+            Ok(eps) => eps,
+            Err(err) => {
+                warn!(
+                    feed_id = feed.id,
+                    podcastindex_id,
+                    error = %err,
+                    "podcastindex episode fetch failed; falling back to direct RSS fetch"
+                );
+                return None;
+            }
+        };
+
+        let now = self.now();
+        let new_items: Vec<NewItem> = episodes
+            .into_iter()
+            .map(|ep| NewItem {
+                guid: ep.guid,
+                title: ep.title,
+                link: ep.link,
+                author: ep.author,
+                summary: ep.summary,
+                content_text: ep.content_text,
+                published_at: ep.published_at,
+                audio_url: ep.audio_url,
+                audio_mime: ep.audio_mime,
+                duration_secs: ep.duration_secs,
+                chapters_url: ep.chapters_url,
+                transcripts: ep.transcripts,
+                persons: ep.persons,
+                season: ep.season,
+                episode_number: ep.episode_number,
+            })
+            .collect();
+
+        let store = match self.lock_store() {
+            Ok(s) => s,
+            Err(err) => {
+                warn!(feed_id = feed.id, error = %err, "store lock failed during podcastindex refresh");
+                return None;
+            }
+        };
+
+        let new_title = if feed.title == feed.url {
+            lookup_meta.as_ref().and_then(|m| m.title.as_deref())
+        } else {
+            None
+        };
+        let description = lookup_meta.as_ref().and_then(|m| m.description.as_deref());
+        let site_url = lookup_meta.as_ref().and_then(|m| m.site_url.as_deref());
+
+        if let Err(err) = store.record_fetch_metadata(
+            feed.id,
+            now,
+            FetchMetadataUpdate {
+                title: new_title,
+                description,
+                site_url,
+                feed_type: Some("podcast"),
+                podcastindex_id: Some(podcastindex_id),
+                ..Default::default()
+            },
+        ) {
+            warn!(feed_id = feed.id, error = %err, "failed to record podcastindex feed metadata");
+            return None;
+        }
+
+        match store.upsert_items(feed.id, &new_items, now) {
+            Ok(upserted) => {
+                debug!(
+                    feed_id = feed.id,
+                    podcastindex_id,
+                    items = upserted,
+                    "feed refreshed via podcastindex"
+                );
+                Some(RefreshOutcome::Updated)
+            }
+            Err(err) => {
+                warn!(feed_id = feed.id, error = %err, "failed to upsert podcastindex episodes");
+                None
+            }
+        }
+    }
+
     async fn refresh_feed_internal(&self, feed: &FeedRecord) -> Result<RefreshOutcome> {
         self.telemetry.record_network_fetch();
+
+        if let Some(outcome) = self.try_refresh_via_podcastindex(feed).await {
+            return Ok(outcome);
+        }
+
         self.telemetry.record_provider_call("direct");
 
         let outcome = match self
@@ -536,6 +658,7 @@ impl SyndicrateService {
                         description: parsed.description.as_deref(),
                         site_url: parsed.site_url.as_deref(),
                         feed_type: Some(&parsed.feed_type),
+                        podcastindex_id: None,
                         final_url: updated_url,
                     },
                 )?;
