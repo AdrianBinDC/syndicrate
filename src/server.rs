@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
@@ -13,6 +13,7 @@ use rmcp::{tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use tracing::info;
 
 use crate::error::{Result as AppResult, SyndicrateError};
 use crate::service::SyndicrateService;
@@ -24,6 +25,7 @@ syndicrate is a privacy-preserving RSS, Atom, JSON Feed, and podcast MCP server.
 - Use `create_feed`, `list_feeds`, `get_feed`, `update_feed`, and `delete_feed` to manage subscriptions and tags.
 - Use `read_feed` to browse paginated items for a single feed (cache-first with ETag/304 conditional refresh).
 - Use `get_digest` for recent updates across all feeds or by tag, and `search_items` for full-text search over cached articles and episodes.
+- Items include RFC3339 UTC `published_at_iso` alongside `published_at`; `since`/`until` accept RFC3339 (with timezone offsets), `YYYY-MM-DD`, Unix seconds, or relative windows (`24h`/`7d`). Set `include_summary=false` for compact headline/link/timestamp listings, and `include_content=true` when full body text is needed.
 - Use `purge_cache` for cache maintenance and `get_stats` (or `rss://stats`) for privacy-scrubbed aggregate telemetry.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -81,8 +83,13 @@ pub struct PreviewFeedArgs {
     /// Maximum recent items/episodes to return (default: 10, max: 50).
     #[serde(default = "default_preview_limit")]
     pub limit: usize,
-    /// Only return items published on or after this ISO-8601/RFC3339 timestamp, Unix epoch seconds, or relative window like "24h" / "7d".
+    /// Only return items published on or after this RFC3339 timestamp (supports timezone offsets like "2026-12-09T00:00:00-05:00"), "YYYY-MM-DD" date, Unix epoch seconds, or relative window like "24h" / "7d".
     pub since: Option<String>,
+    /// Only return items published on or before this RFC3339 timestamp (supports timezone offsets), "YYYY-MM-DD" date (23:59:59Z), Unix epoch seconds, or relative window.
+    pub until: Option<String>,
+    /// Include item `summary` text on returned items (default: true). Set to false for compact headline/link/timestamp listings.
+    #[serde(default = "default_true")]
+    pub include_summary: bool,
     /// Include full article/episode `content_text` on returned items (default: false, returning compact metadata and `summary`).
     #[serde(default)]
     pub include_content: bool,
@@ -98,19 +105,29 @@ pub struct ReadFeedArgs {
     /// Pagination offset (default: 0).
     #[serde(default)]
     pub offset: usize,
-    /// Only return items published on or after this ISO-8601/RFC3339 timestamp, Unix epoch seconds, or relative window like "24h" / "7d".
+    /// Only return items published on or after this RFC3339 timestamp (supports timezone offsets like "2026-12-09T00:00:00-05:00"), "YYYY-MM-DD" date, Unix epoch seconds, or relative window like "24h" / "7d".
     pub since: Option<String>,
+    /// Only return items published on or before this RFC3339 timestamp (supports timezone offsets), "YYYY-MM-DD" date (23:59:59Z), Unix epoch seconds, or relative window.
+    pub until: Option<String>,
     /// Bypass freshness TTL and force a network check (default: false).
     #[serde(default)]
     pub force_refresh: bool,
+    /// Include item `summary` text on returned items (default: true). Set to false for compact headline/link/timestamp listings.
+    #[serde(default = "default_true")]
+    pub include_summary: bool,
+    /// Include full article/episode `content_text` on returned items (default: false, returning compact metadata and `summary`).
+    #[serde(default)]
+    pub include_content: bool,
 }
 
 #[derive(Debug, Deserialize, Default, JsonSchema)]
 pub struct DigestArgs {
     /// Optional tag filter (e.g. "tech" or "podcasts").
     pub tag: Option<String>,
-    /// Only include items published on or after this RFC3339 timestamp, Unix seconds, or relative window like "24h" / "7d" (default: "7d").
+    /// Only include items published on or after this RFC3339 timestamp (supports timezone offsets like "2026-12-09T00:00:00-05:00"), "YYYY-MM-DD" date, Unix seconds, or relative window like "24h" / "7d" (default: "7d").
     pub since: Option<String>,
+    /// Only include items published on or before this RFC3339 timestamp (supports timezone offsets), "YYYY-MM-DD" date (23:59:59Z), Unix seconds, or relative window.
+    pub until: Option<String>,
     /// Maximum items to return (default: 30, max: 200).
     #[serde(default = "default_digest_limit")]
     pub limit: usize,
@@ -120,6 +137,9 @@ pub struct DigestArgs {
     /// Refresh stale feeds (past freshness TTL) before building the digest (default: true).
     #[serde(default = "default_true")]
     pub refresh_stale: bool,
+    /// Include item `summary` text on returned items (default: true). Set to false for compact headline/link/timestamp listings.
+    #[serde(default = "default_true")]
+    pub include_summary: bool,
     /// Include full article/episode `content_text` on returned items (default: false, returning compact metadata and `summary`).
     #[serde(default)]
     pub include_content: bool,
@@ -133,14 +153,19 @@ pub struct SearchItemsArgs {
     pub feed_id: Option<i64>,
     /// Optional tag filter.
     pub tag: Option<String>,
-    /// Optional lower bound timestamp (RFC3339, Unix seconds, or relative like "7d").
+    /// Optional lower bound timestamp (RFC3339 with optional timezone offset, "YYYY-MM-DD", Unix seconds, or relative like "7d").
     pub since: Option<String>,
+    /// Optional upper bound timestamp (RFC3339 with optional timezone offset, "YYYY-MM-DD" at 23:59:59Z, Unix seconds, or relative).
+    pub until: Option<String>,
     /// Maximum matches to return (default: 20, max: 200).
     #[serde(default = "default_limit")]
     pub limit: usize,
     /// Pagination offset (default: 0).
     #[serde(default)]
     pub offset: usize,
+    /// Include item `summary` text on returned items (default: true). Set to false for compact headline/link/timestamp listings.
+    #[serde(default = "default_true")]
+    pub include_summary: bool,
     /// Include full article/episode `content_text` on returned items (default: false, returning compact metadata and `summary`; FTS5 still searches full `content_text`).
     #[serde(default)]
     pub include_content: bool,
@@ -185,8 +210,23 @@ fn default_podcast_limit() -> usize {
     10
 }
 
-/// Parse an RFC3339 timestamp, Unix seconds integer, or relative duration ("24h", "7d", "30m").
+/// Parse an RFC3339 timestamp (with Z or offset), `YYYY-MM-DD` date (00:00:00Z),
+/// Unix seconds integer, or relative duration ("24h", "7d", "30m").
 pub fn parse_since(raw: Option<&str>, now: i64) -> AppResult<Option<i64>> {
+    parse_bound(raw, now, "since", false)
+}
+
+/// Parse an upper-bound timestamp (`YYYY-MM-DD` resolves to 23:59:59Z).
+pub fn parse_until(raw: Option<&str>, now: i64) -> AppResult<Option<i64>> {
+    parse_bound(raw, now, "until", true)
+}
+
+fn parse_bound(
+    raw: Option<&str>,
+    now: i64,
+    field_name: &str,
+    end_of_day_for_date: bool,
+) -> AppResult<Option<i64>> {
     let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
@@ -197,6 +237,16 @@ pub fn parse_since(raw: Option<&str>, now: i64) -> AppResult<Option<i64>> {
 
     if let Ok(dt) = DateTime::parse_from_rfc3339(text) {
         return Ok(Some(dt.with_timezone(&Utc).timestamp()));
+    }
+
+    if let Ok(date) = NaiveDate::parse_from_str(text, "%Y-%m-%d") {
+        let dt = if end_of_day_for_date {
+            date.and_hms_opt(23, 59, 59)
+        } else {
+            date.and_hms_opt(0, 0, 0)
+        }
+        .ok_or_else(|| SyndicrateError::InvalidInput(format!("invalid date '{text}'")))?;
+        return Ok(Some(dt.and_utc().timestamp()));
     }
 
     // Relative shorthand: "<N>m", "<N>h", "<N>d"
@@ -218,14 +268,31 @@ pub fn parse_since(raw: Option<&str>, now: i64) -> AppResult<Option<i64>> {
     }
 
     Err(SyndicrateError::InvalidInput(format!(
-        "invalid 'since' timestamp '{text}': expected RFC3339, Unix seconds, or relative like '24h' / '7d'"
+        "invalid '{field_name}' timestamp '{text}': expected RFC3339, YYYY-MM-DD, Unix seconds, or relative like '24h' / '7d'"
     )))
 }
 
-fn to_json_tool_result<T: Serialize>(value: &T) -> std::result::Result<CallToolResult, ErrorData> {
-    let text = serde_json::to_string_pretty(value)
-        .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-    Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+fn validate_time_range(since: Option<i64>, until: Option<i64>) -> AppResult<()> {
+    if let (Some(s), Some(u)) = (since, until) {
+        if s > u {
+            return Err(SyndicrateError::InvalidInput(
+                "'since' must not be after 'until'".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn to_json_tool_result<T: Serialize>(
+    value: &T,
+) -> std::result::Result<(CallToolResult, usize), ErrorData> {
+    let text =
+        serde_json::to_string(value).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+    let payload_bytes = text.len();
+    Ok((
+        CallToolResult::success(vec![ContentBlock::text(text)]),
+        payload_bytes,
+    ))
 }
 
 #[derive(Clone)]
@@ -263,8 +330,27 @@ impl SyndicrateServer {
             .telemetry()
             .record_tool_call(tool_name, elapsed_ms, outcome.is_err());
         match outcome {
-            Ok(val) => to_json_tool_result(&val),
-            Err(err) => Err(err.into()),
+            Ok(val) => {
+                let (result, payload_bytes) = to_json_tool_result(&val)?;
+                info!(
+                    tool = tool_name,
+                    duration_ms = elapsed_ms,
+                    payload_bytes,
+                    is_error = false,
+                    "mcp tool call"
+                );
+                Ok(result)
+            }
+            Err(err) => {
+                info!(
+                    tool = tool_name,
+                    duration_ms = elapsed_ms,
+                    payload_bytes = 0usize,
+                    is_error = true,
+                    "mcp tool call"
+                );
+                Err(err.into())
+            }
         }
     }
 }
@@ -372,7 +458,7 @@ impl SyndicrateServer {
 
     #[tool(
         name = "preview_feed",
-        description = "Preview an RSS, Atom, JSON Feed, or podcast URL (metadata + latest items/episodes) without subscribing or writing to SQLite. Validates URL against SSRF rules, uses PodcastIndex when indexed (including Podcasting 2.0 metadata) with direct-HTTP fallback, and omits full content_text by default; set include_content=true to include it."
+        description = "Preview an RSS, Atom, JSON Feed, or podcast URL (metadata + latest items/episodes) without subscribing or writing to SQLite. Validates URL against SSRF rules, uses PodcastIndex when indexed (including Podcasting 2.0 metadata) with direct-HTTP fallback, includes RFC3339 published_at_iso timestamps, and omits full content_text by default; set include_content=true to include it or include_summary=false for headline-only output."
     )]
     async fn preview_feed(
         &self,
@@ -381,16 +467,25 @@ impl SyndicrateServer {
         self.tracked("preview_feed", || async move {
             let now = Utc::now().timestamp();
             let since = parse_since(args.since.as_deref(), now)?;
-            self.service
-                .preview_feed(&args.url, args.limit, since, args.include_content)
-                .await
+            let until = parse_until(args.until.as_deref(), now)?;
+            validate_time_range(since, until)?;
+            let mut resp = self
+                .service
+                .preview_feed(&args.url, args.limit, since, until, args.include_content)
+                .await?;
+            if !args.include_summary {
+                for item in &mut resp.items {
+                    item.summary = None;
+                }
+            }
+            Ok(resp)
         })
         .await
     }
 
     #[tool(
         name = "read_feed",
-        description = "Read paginated items/episodes from a subscribed feed. Prefers local SQLite cache within freshness TTL, uses conditional ETag/Last-Modified (304) when refreshing, and strips HTML to clean text."
+        description = "Read paginated items/episodes from a subscribed feed. Prefers local SQLite cache within freshness TTL, uses conditional ETag/Last-Modified (304) when refreshing, includes RFC3339 published_at_iso timestamps, and omits full content_text by default; set include_content=true to include it or include_summary=false for headline-only output."
     )]
     async fn read_feed(
         &self,
@@ -399,22 +494,37 @@ impl SyndicrateServer {
         self.tracked("read_feed", || async move {
             let now = Utc::now().timestamp();
             let since = parse_since(args.since.as_deref(), now)?;
-            self.service
+            let until = parse_until(args.until.as_deref(), now)?;
+            validate_time_range(since, until)?;
+            let mut resp = self
+                .service
                 .read_feed(
                     args.feed_id,
                     args.limit,
                     args.offset,
                     since,
+                    until,
                     args.force_refresh,
                 )
-                .await
+                .await?;
+            if !args.include_content || !args.include_summary {
+                for item in &mut resp.items {
+                    if !args.include_content {
+                        item.content_text = None;
+                    }
+                    if !args.include_summary {
+                        item.summary = None;
+                    }
+                }
+            }
+            Ok(resp)
         })
         .await
     }
 
     #[tool(
         name = "get_digest",
-        description = "Build a chronological digest of recent articles and podcast episodes across all feeds or a specific tag (default window: last 7d). Omits full content_text by default for compact payloads; set include_content=true to include it."
+        description = "Build a chronological digest of recent articles and podcast episodes across all feeds or a specific tag (default window: last 7d). Includes RFC3339 published_at_iso timestamps and omits full content_text by default for compact payloads; set include_content=true to include it or include_summary=false for headline-only output."
     )]
     async fn get_digest(
         &self,
@@ -424,19 +534,27 @@ impl SyndicrateServer {
             let now = Utc::now().timestamp();
             let since_str = args.since.as_deref().unwrap_or("7d");
             let since = parse_since(Some(since_str), now)?;
+            let until = parse_until(args.until.as_deref(), now)?;
+            validate_time_range(since, until)?;
             let mut digest = self
                 .service
                 .get_digest(
                     args.tag.as_deref(),
                     since,
+                    until,
                     args.limit,
                     args.offset,
                     args.refresh_stale,
                 )
                 .await?;
-            if !args.include_content {
+            if !args.include_content || !args.include_summary {
                 for entry in &mut digest.items {
-                    entry.item.content_text = None;
+                    if !args.include_content {
+                        entry.item.content_text = None;
+                    }
+                    if !args.include_summary {
+                        entry.item.summary = None;
+                    }
                 }
             }
             Ok(digest)
@@ -446,7 +564,7 @@ impl SyndicrateServer {
 
     #[tool(
         name = "search_items",
-        description = "Full-text search (SQLite FTS5) across cached articles and podcast episodes, optionally filtered by feed_id, tag, or since timestamp. Always searches full content_text but omits it from returned items by default; set include_content=true to include it."
+        description = "Full-text search (SQLite FTS5) across cached articles and podcast episodes, optionally filtered by feed_id, tag, or since/until timestamps. Includes RFC3339 published_at_iso timestamps and always searches full content_text while omitting it from returned items by default; set include_content=true to include it or include_summary=false for headline-only output."
     )]
     async fn search_items(
         &self,
@@ -455,17 +573,25 @@ impl SyndicrateServer {
         self.tracked("search_items", || async move {
             let now = Utc::now().timestamp();
             let since = parse_since(args.since.as_deref(), now)?;
+            let until = parse_until(args.until.as_deref(), now)?;
+            validate_time_range(since, until)?;
             let mut items = self.service.search_items(
                 &args.query,
                 args.feed_id,
                 args.tag.as_deref(),
                 since,
+                until,
                 args.limit,
                 args.offset,
             )?;
-            if !args.include_content {
+            if !args.include_content || !args.include_summary {
                 for entry in &mut items {
-                    entry.item.content_text = None;
+                    if !args.include_content {
+                        entry.item.content_text = None;
+                    }
+                    if !args.include_summary {
+                        entry.item.summary = None;
+                    }
                 }
             }
             Ok(json!({ "count": items.len(), "items": items }))
@@ -583,10 +709,10 @@ impl ServerHandler for SyndicrateServer {
         let uri = request.uri.as_str();
         let payload = if uri == "rss://feeds" {
             let feeds = self.service.list_feeds(None, None)?;
-            serde_json::to_string_pretty(&json!({ "count": feeds.len(), "feeds": feeds }))
+            serde_json::to_string(&json!({ "count": feeds.len(), "feeds": feeds }))
         } else if uri == "rss://stats" {
             let stats = self.service.stats()?;
-            serde_json::to_string_pretty(&stats)
+            serde_json::to_string(&stats)
         } else if let Some(rest) = uri
             .strip_prefix("rss://feeds/")
             .and_then(|s| s.strip_suffix("/items"))
@@ -594,8 +720,11 @@ impl ServerHandler for SyndicrateServer {
             let feed_id: i64 = rest.parse().map_err(|_| {
                 ErrorData::invalid_params(format!("invalid feed id in URI '{uri}'"), None)
             })?;
-            let resp = self.service.read_feed(feed_id, 25, 0, None, false).await?;
-            serde_json::to_string_pretty(&resp)
+            let resp = self
+                .service
+                .read_feed(feed_id, 25, 0, None, None, false)
+                .await?;
+            serde_json::to_string(&resp)
         } else {
             return Err(ErrorData::resource_not_found(
                 format!("unknown resource URI '{uri}'"),
@@ -617,9 +746,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_since_formats() {
+    fn parses_since_and_until_formats() {
         let now = 1_700_000_000i64;
         assert_eq!(parse_since(None, now).unwrap(), None);
+        assert_eq!(parse_until(None, now).unwrap(), None);
         assert_eq!(
             parse_since(Some("1699990000"), now).unwrap(),
             Some(1_699_990_000)
@@ -634,6 +764,27 @@ mod tests {
             parse_since(Some("2026-12-08T00:00:00Z"), now).unwrap(),
             Some(1_796_688_000)
         );
+        // Timezone offsets (e.g. EST -05:00 and CET +02:00)
+        assert_eq!(
+            parse_since(Some("2026-12-09T00:00:00-05:00"), now).unwrap(),
+            Some(1_796_792_400)
+        );
+        assert_eq!(
+            parse_until(Some("2026-12-09T02:00:00+02:00"), now).unwrap(),
+            Some(1_796_774_400)
+        );
+        // YYYY-MM-DD resolves to 00:00:00Z for `since` and 23:59:59Z for `until`
+        assert_eq!(
+            parse_since(Some("2026-12-08"), now).unwrap(),
+            Some(1_796_688_000)
+        );
+        assert_eq!(
+            parse_until(Some("2026-12-08"), now).unwrap(),
+            Some(1_796_688_000 + 86_399)
+        );
         assert!(parse_since(Some("not-a-date"), now).is_err());
+        assert!(parse_until(Some("not-a-date"), now).is_err());
+        assert!(validate_time_range(Some(100), Some(100)).is_ok());
+        assert!(validate_time_range(Some(101), Some(100)).is_err());
     }
 }

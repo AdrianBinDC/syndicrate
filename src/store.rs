@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension};
@@ -159,6 +159,8 @@ pub struct ItemRecord {
     pub content_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub published_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_at_iso: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -594,6 +596,7 @@ impl Store {
         limit: usize,
         offset: usize,
         since: Option<i64>,
+        until: Option<i64>,
     ) -> Result<Vec<ItemRecord>> {
         let limit = limit.min(200) as i64;
         let offset = offset as i64;
@@ -605,11 +608,12 @@ impl Store {
              FROM items
              WHERE feed_id = ?1
                AND (?2 IS NULL OR COALESCE(published_at, cached_at) >= ?2)
+               AND (?3 IS NULL OR COALESCE(published_at, cached_at) <= ?3)
              ORDER BY COALESCE(published_at, cached_at) DESC, id DESC
-             LIMIT ?3 OFFSET ?4",
+             LIMIT ?4 OFFSET ?5",
         )?;
 
-        let rows = stmt.query_map(params![feed_id, since, limit, offset], row_to_item)?;
+        let rows = stmt.query_map(params![feed_id, since, until, limit, offset], row_to_item)?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
@@ -617,6 +621,7 @@ impl Store {
         &self,
         tag: Option<&str>,
         since: Option<i64>,
+        until: Option<i64>,
         limit: usize,
         offset: usize,
     ) -> Result<Vec<DigestItem>> {
@@ -635,10 +640,11 @@ impl Store {
                  JOIN feed_tags ft ON ft.feed_id = f.id
                  WHERE ft.tag = ?1
                    AND (?2 IS NULL OR COALESCE(i.published_at, i.cached_at) >= ?2)
+                   AND (?3 IS NULL OR COALESCE(i.published_at, i.cached_at) <= ?3)
                  ORDER BY COALESCE(i.published_at, i.cached_at) DESC, i.id DESC
-                 LIMIT ?3 OFFSET ?4",
+                 LIMIT ?4 OFFSET ?5",
             )?;
-            let rows = stmt.query_map(params![t, since, limit, offset], |r| {
+            let rows = stmt.query_map(params![t, since, until, limit, offset], |r| {
                 Ok((row_to_item(r)?, r.get::<_, String>(18)?))
             })?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
@@ -651,34 +657,27 @@ impl Store {
                  FROM items i
                  JOIN feeds f ON f.id = i.feed_id
                  WHERE (?1 IS NULL OR COALESCE(i.published_at, i.cached_at) >= ?1)
+                   AND (?2 IS NULL OR COALESCE(i.published_at, i.cached_at) <= ?2)
                  ORDER BY COALESCE(i.published_at, i.cached_at) DESC, i.id DESC
-                 LIMIT ?2 OFFSET ?3",
+                 LIMIT ?3 OFFSET ?4",
             )?;
-            let rows = stmt.query_map(params![since, limit, offset], |r| {
+            let rows = stmt.query_map(params![since, until, limit, offset], |r| {
                 Ok((row_to_item(r)?, r.get::<_, String>(18)?))
             })?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
 
-        let mut results = Vec::with_capacity(raw.len());
-        for (item, feed_title) in raw {
-            let feed_tags = self.get_tags(item.feed_id)?;
-            results.push(DigestItem {
-                feed_id: item.feed_id,
-                feed_title,
-                feed_tags,
-                item,
-            });
-        }
-        Ok(results)
+        self.hydrate_digest_items(raw)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn search_items(
         &self,
         query: &str,
         feed_id: Option<i64>,
         tag: Option<&str>,
         since: Option<i64>,
+        until: Option<i64>,
         limit: usize,
         offset: usize,
     ) -> Result<Vec<DigestItem>> {
@@ -701,13 +700,14 @@ impl Store {
                    AND ft.tag = ?2
                    AND (?3 IS NULL OR i.feed_id = ?3)
                    AND (?4 IS NULL OR COALESCE(i.published_at, i.cached_at) >= ?4)
+                   AND (?5 IS NULL OR COALESCE(i.published_at, i.cached_at) <= ?5)
                  ORDER BY bm25(items_fts), COALESCE(i.published_at, i.cached_at) DESC
-                 LIMIT ?5 OFFSET ?6",
+                 LIMIT ?6 OFFSET ?7",
             )?;
-            let rows = stmt
-                .query_map(params![fts_query, t, feed_id, since, limit, offset], |r| {
-                    Ok((row_to_item(r)?, r.get::<_, String>(18)?))
-                })?;
+            let rows = stmt.query_map(
+                params![fts_query, t, feed_id, since, until, limit, offset],
+                |r| Ok((row_to_item(r)?, r.get::<_, String>(18)?)),
+            )?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         } else {
             let mut stmt = self.conn.prepare(
@@ -721,18 +721,32 @@ impl Store {
                  WHERE items_fts MATCH ?1
                    AND (?2 IS NULL OR i.feed_id = ?2)
                    AND (?3 IS NULL OR COALESCE(i.published_at, i.cached_at) >= ?3)
+                   AND (?4 IS NULL OR COALESCE(i.published_at, i.cached_at) <= ?4)
                  ORDER BY bm25(items_fts), COALESCE(i.published_at, i.cached_at) DESC
-                 LIMIT ?4 OFFSET ?5",
+                 LIMIT ?5 OFFSET ?6",
             )?;
-            let rows = stmt.query_map(params![fts_query, feed_id, since, limit, offset], |r| {
-                Ok((row_to_item(r)?, r.get::<_, String>(18)?))
-            })?;
+            let rows = stmt.query_map(
+                params![fts_query, feed_id, since, until, limit, offset],
+                |r| Ok((row_to_item(r)?, r.get::<_, String>(18)?)),
+            )?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
 
+        self.hydrate_digest_items(raw)
+    }
+
+    fn hydrate_digest_items(&self, raw: Vec<(ItemRecord, String)>) -> Result<Vec<DigestItem>> {
+        let mut tags_by_feed: HashMap<i64, Vec<String>> = HashMap::new();
         let mut results = Vec::with_capacity(raw.len());
         for (item, feed_title) in raw {
-            let feed_tags = self.get_tags(item.feed_id)?;
+            let feed_tags = match tags_by_feed.get(&item.feed_id) {
+                Some(tags) => tags.clone(),
+                None => {
+                    let tags = self.get_tags(item.feed_id)?;
+                    tags_by_feed.insert(item.feed_id, tags.clone());
+                    tags
+                }
+            };
             results.push(DigestItem {
                 feed_id: item.feed_id,
                 feed_title,
@@ -871,7 +885,14 @@ fn ensure_column(conn: &Connection, table: &str, column: &str, col_type: &str) -
     Ok(())
 }
 
+/// Format an optional Unix epoch seconds timestamp as an RFC3339 UTC string.
+pub fn format_unix_rfc3339(ts: Option<i64>) -> Option<String> {
+    ts.and_then(|secs| chrono::DateTime::from_timestamp(secs, 0))
+        .map(|dt| dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
+}
+
 fn row_to_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRecord> {
+    let published_at: Option<i64> = r.get(8)?;
     let transcripts_json: Option<String> = r.get(13)?;
     let persons_json: Option<String> = r.get(14)?;
     let transcripts: Vec<PodcastTranscript> = transcripts_json
@@ -891,7 +912,8 @@ fn row_to_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRecord> {
         author: r.get(5)?,
         summary: r.get(6)?,
         content_text: r.get(7)?,
-        published_at: r.get(8)?,
+        published_at,
+        published_at_iso: format_unix_rfc3339(published_at),
         audio_url: r.get(9)?,
         audio_mime: r.get(10)?,
         duration_secs: r
@@ -1061,22 +1083,34 @@ mod tests {
 
         // FTS5 search matches safely even with punctuation
         let hits = store
-            .search_items("Tokio", None, Some("tech"), None, 10, 0)
+            .search_items("Tokio", None, Some("tech"), None, None, 10, 0)
             .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].item.guid, "ep-1");
+        assert_eq!(
+            hits[0].item.published_at_iso.as_deref(),
+            Some("1970-01-01T00:16:40Z")
+        );
 
-        let digest = store.list_digest(Some("tech"), Some(900), 10, 0).unwrap();
+        let digest = store
+            .list_digest(Some("tech"), Some(900), None, 10, 0)
+            .unwrap();
         assert_eq!(digest.len(), 1);
         assert_eq!(digest[0].item.guid, "ep-1");
+
+        let upper_bounded = store
+            .list_digest(Some("tech"), None, Some(600), 10, 0)
+            .unwrap();
+        assert_eq!(upper_bounded.len(), 1);
+        assert_eq!(upper_bounded[0].item.guid, "ep-2");
 
         // Evict anything older than t=1000
         let purged = store.purge_expired(1_000).unwrap();
         assert_eq!(purged.items_deleted, 1);
         assert_eq!(purged.search_entries_deleted, 1);
-        assert_eq!(store.list_items(f1.id, 10, 0, None).unwrap().len(), 1);
+        assert_eq!(store.list_items(f1.id, 10, 0, None, None).unwrap().len(), 1);
         assert!(store
-            .search_items("Historical", None, None, None, 10, 0)
+            .search_items("Historical", None, None, None, None, 10, 0)
             .unwrap()
             .is_empty());
         assert!(store.get_search_cache("old-hash", 0).unwrap().is_none());
@@ -1085,7 +1119,7 @@ mod tests {
         // Deleting feed also cleans FTS5 index
         store.delete_feed(f1.id).unwrap();
         assert!(store
-            .search_items("Tokio", None, None, None, 10, 0)
+            .search_items("Tokio", None, None, None, None, 10, 0)
             .unwrap()
             .is_empty());
     }
@@ -1187,7 +1221,7 @@ mod tests {
         let feed = store.get_feed(1).unwrap().unwrap();
         assert_eq!(feed.title, "Legacy Feed");
         assert_eq!(feed.podcastindex_id, None);
-        let items = store.list_items(1, 10, 0, None).unwrap();
+        let items = store.list_items(1, 10, 0, None, None).unwrap();
         assert_eq!(items.len(), 1);
         assert_eq!(items[0].guid, "old-guid");
         assert!(items[0].transcripts.is_empty());

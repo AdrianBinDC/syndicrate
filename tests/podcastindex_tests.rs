@@ -256,7 +256,7 @@ async fn podcastindex_feed_and_episode_lookup_caches_podcasting_2_0_fields() {
     );
 
     let read = service
-        .read_feed(feed.id, 10, 0, None, false)
+        .read_feed(feed.id, 10, 0, None, None, false)
         .await
         .unwrap();
     assert!(read.from_cache);
@@ -287,7 +287,10 @@ async fn podcastindex_feed_and_episode_lookup_caches_podcasting_2_0_fields() {
 
     // Subsequent forced refresh uses cached podcastindex_id -> skips /podcasts/byfeedurl
     // (/podcasts/byfeedurl has expect(1), /episodes/byfeedid has expect(2)).
-    let refreshed = service.read_feed(feed.id, 10, 0, None, true).await.unwrap();
+    let refreshed = service
+        .read_feed(feed.id, 10, 0, None, None, true)
+        .await
+        .unwrap();
     assert!(!refreshed.from_cache);
     assert_eq!(refreshed.items.len(), 1);
 
@@ -343,7 +346,10 @@ async fn unindexed_atom_feed_falls_back_to_direct_and_skips_podcastindex_on_refr
     assert_eq!(feed.title, "Systems Blog");
 
     // Forced refresh on a known Atom feed should go directly to origin (byfeedurl expect(1)).
-    let refreshed = service.read_feed(feed.id, 10, 0, None, true).await.unwrap();
+    let refreshed = service
+        .read_feed(feed.id, 10, 0, None, None, true)
+        .await
+        .unwrap();
     assert_eq!(refreshed.items.len(), 1);
     assert_eq!(refreshed.items[0].title, "Zero-Copy Parsers");
 }
@@ -395,7 +401,7 @@ async fn podcastindex_error_falls_back_gracefully_to_direct_rss_fetch() {
     assert_eq!(feed.feed_type, "podcast");
 
     let read = service
-        .read_feed(feed.id, 10, 0, None, false)
+        .read_feed(feed.id, 10, 0, None, None, false)
         .await
         .unwrap();
     assert_eq!(read.items.len(), 1);

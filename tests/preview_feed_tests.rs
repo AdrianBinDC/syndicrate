@@ -177,7 +177,7 @@ async fn preview_feed_uses_podcastindex_and_does_not_persist_to_store() {
     let (service, _tel) = build_service(Some(pi_server.uri()), apple_server.uri(), false, clock);
 
     let preview = service
-        .preview_feed(&feed_url, 1, None, false)
+        .preview_feed(&feed_url, 1, None, None, false)
         .await
         .unwrap();
 
@@ -188,6 +188,10 @@ async fn preview_feed_uses_podcastindex_and_does_not_persist_to_store() {
     assert_eq!(preview.total_items, 2);
     assert_eq!(preview.items.len(), 1);
     assert_eq!(preview.items[0].title, "Episode 275");
+    assert_eq!(
+        preview.items[0].published_at_iso.as_deref(),
+        Some("2026-12-08T00:33:20Z")
+    );
     assert_eq!(preview.items[0].duration_secs, Some(5400));
     assert_eq!(
         preview.items[0].chapters_url.as_deref(),
@@ -231,7 +235,7 @@ async fn preview_feed_falls_back_to_direct_rss_honors_since_and_include_content(
 
     // Filter with `since` (2026-12-01T00:00:00Z = 1796083200) -> only Newest Episode matches
     let filtered = service
-        .preview_feed(&feed_url, 10, Some(1_796_083_200), false)
+        .preview_feed(&feed_url, 10, Some(1_796_083_200), None, false)
         .await
         .unwrap();
     assert_eq!(filtered.provider, "direct");
@@ -241,12 +245,16 @@ async fn preview_feed_falls_back_to_direct_rss_honors_since_and_include_content(
     assert_eq!(filtered.total_items, 1);
     assert_eq!(filtered.items.len(), 1);
     assert_eq!(filtered.items[0].guid, "ep-new");
+    assert_eq!(
+        filtered.items[0].published_at_iso.as_deref(),
+        Some("2026-12-08T12:00:00Z")
+    );
     assert_eq!(filtered.items[0].duration_secs, Some(995)); // 16:35
     assert_eq!(filtered.items[0].content_text, None);
 
     // Without `since`, items are sorted newest-first
     let all = service
-        .preview_feed(&feed_url, 10, None, true)
+        .preview_feed(&feed_url, 10, None, None, true)
         .await
         .unwrap();
     assert_eq!(all.total_items, 2);
@@ -264,7 +272,7 @@ async fn preview_feed_enforces_ssrf_guard() {
     let (service, _tel) = build_service(None, apple_server.uri(), true, clock);
 
     let err = service
-        .preview_feed("http://127.0.0.1:8091/health", 5, None, false)
+        .preview_feed("http://127.0.0.1:8091/health", 5, None, None, false)
         .await
         .unwrap_err();
     assert!(matches!(err, SyndicrateError::UnsafeUrl(_)));
@@ -320,13 +328,15 @@ async fn preview_feed_mcp_tool_wire_protocol_and_schema() {
     assert!(props.get("url").is_some());
     assert!(props.get("limit").is_some());
     assert!(props.get("since").is_some());
+    assert!(props.get("until").is_some());
+    assert!(props.get("include_summary").is_some());
     assert!(props.get("include_content").is_some());
     assert!(props["since"]["description"]
         .as_str()
         .unwrap_or_default()
         .contains("7d"));
 
-    // Default call omits content_text
+    // Default call omits content_text while including summary and published_at_iso
     let feed_url = format!("{}/feed.json", origin_server.uri());
     let args = json!({ "url": feed_url, "limit": 5, "since": "7d" })
         .as_object()
@@ -338,12 +348,33 @@ async fn preview_feed_mcp_tool_wire_protocol_and_schema() {
         .unwrap();
     assert!(!res.is_error.unwrap_or(false));
     let first = serde_json::to_value(res.content.first().unwrap()).unwrap();
-    let payload: serde_json::Value = serde_json::from_str(first["text"].as_str().unwrap()).unwrap();
+    let raw_text = first["text"].as_str().unwrap();
+    assert!(!raw_text.contains("\n  "), "expected compact JSON output");
+    let payload: serde_json::Value = serde_json::from_str(raw_text).unwrap();
     assert_eq!(payload["title"], "Wire Preview Blog");
     assert_eq!(payload["feed_type"], "json");
     assert_eq!(payload["provider"], "direct");
     assert_eq!(payload["items"].as_array().unwrap().len(), 1);
     assert!(payload["items"][0].get("content_text").is_none());
+    assert_eq!(payload["items"][0]["summary"], "Short summary.");
+    assert!(payload["items"][0]["published_at_iso"].as_str().is_some());
+
+    // include_summary: false omits summary for compact headline output
+    let args_headlines = json!({ "url": feed_url, "include_summary": false })
+        .as_object()
+        .cloned()
+        .unwrap();
+    let res_headlines = client
+        .call_tool(CallToolRequestParams::new("preview_feed").with_arguments(args_headlines))
+        .await
+        .unwrap();
+    assert!(!res_headlines.is_error.unwrap_or(false));
+    let first_hl = serde_json::to_value(res_headlines.content.first().unwrap()).unwrap();
+    let payload_hl: serde_json::Value =
+        serde_json::from_str(first_hl["text"].as_str().unwrap()).unwrap();
+    assert!(payload_hl["items"][0].get("summary").is_none());
+    assert!(payload_hl["items"][0].get("content_text").is_none());
+    assert_eq!(payload_hl["items"][0]["title"], "Fresh Post");
 
     // Opt-in include_content: true includes content_text
     let args_full = json!({ "url": feed_url, "include_content": true })

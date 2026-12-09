@@ -1,7 +1,10 @@
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
 use crate::clients::{
@@ -13,10 +16,12 @@ use crate::error::{Result, SyndicrateError};
 use crate::parser::parse_feed;
 use crate::security::{hash_identifier, redact_url, validate_feed_url};
 use crate::store::{
-    CreateFeedInput, DigestItem, FeedRecord, FetchMetadataUpdate, ItemRecord, NewItem,
-    PurgeSummary, Store, UpdateFeedPatch,
+    format_unix_rfc3339, CreateFeedInput, DigestItem, FeedRecord, FetchMetadataUpdate, ItemRecord,
+    NewItem, PurgeSummary, Store, UpdateFeedPatch,
 };
 use crate::telemetry::{Telemetry, TelemetrySnapshot};
+
+const MAX_CONCURRENT_DIGEST_REFRESHES: usize = 8;
 
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
@@ -43,6 +48,8 @@ pub struct PreviewItem {
     pub content_text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub published_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_at_iso: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub audio_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -111,6 +118,7 @@ pub struct SyndicrateService {
     directory: Arc<dyn PodcastDirectory>,
     telemetry: Arc<Telemetry>,
     clock: Clock,
+    last_sweep_at: Arc<AtomicI64>,
 }
 
 impl SyndicrateService {
@@ -139,6 +147,7 @@ impl SyndicrateService {
             directory,
             telemetry,
             clock,
+            last_sweep_at: Arc::new(AtomicI64::new(i64::MIN)),
         }
     }
 
@@ -283,6 +292,7 @@ impl SyndicrateService {
         url: &str,
         limit: usize,
         since: Option<i64>,
+        until: Option<i64>,
         include_content: bool,
     ) -> Result<PreviewFeedResponse> {
         let validated_url = self.validate_url_with_telemetry(url)?;
@@ -302,6 +312,8 @@ impl SyndicrateService {
                                 .into_iter()
                                 .filter(|ep| {
                                     since.is_none_or(|s| ep.published_at.is_some_and(|p| p >= s))
+                                        && until
+                                            .is_none_or(|u| ep.published_at.is_some_and(|p| p <= u))
                                 })
                                 .map(|ep| PreviewItem {
                                     guid: ep.guid,
@@ -315,6 +327,7 @@ impl SyndicrateService {
                                         None
                                     },
                                     published_at: ep.published_at,
+                                    published_at_iso: format_unix_rfc3339(ep.published_at),
                                     audio_url: ep.audio_url,
                                     audio_mime: ep.audio_mime,
                                     duration_secs: ep.duration_secs,
@@ -385,7 +398,10 @@ impl SyndicrateService {
         let mut items: Vec<PreviewItem> = parsed
             .items
             .into_iter()
-            .filter(|it| since.is_none_or(|s| it.published_at.is_some_and(|p| p >= s)))
+            .filter(|it| {
+                since.is_none_or(|s| it.published_at.is_some_and(|p| p >= s))
+                    && until.is_none_or(|u| it.published_at.is_some_and(|p| p <= u))
+            })
             .map(|it| PreviewItem {
                 guid: it.guid,
                 title: it.title,
@@ -398,6 +414,7 @@ impl SyndicrateService {
                     None
                 },
                 published_at: it.published_at,
+                published_at_iso: format_unix_rfc3339(it.published_at),
                 audio_url: it.audio_url,
                 audio_mime: it.audio_mime,
                 duration_secs: it.duration_secs,
@@ -432,9 +449,10 @@ impl SyndicrateService {
         limit: usize,
         offset: usize,
         since: Option<i64>,
+        until: Option<i64>,
         force_refresh: bool,
     ) -> Result<ReadFeedResponse> {
-        self.evict_expired_internal()?;
+        self.maybe_evict_expired()?;
 
         let feed = self.get_feed(feed_id)?;
         let now = self.now();
@@ -458,7 +476,7 @@ impl SyndicrateService {
                     // If we already have cached items, serve stale cache gracefully on transient network failure.
                     let has_cached = {
                         let store = self.lock_store()?;
-                        !store.list_items(feed_id, 1, 0, None)?.is_empty()
+                        !store.list_items(feed_id, 1, 0, None, None)?.is_empty()
                     };
                     if has_cached {
                         warn!(
@@ -479,7 +497,7 @@ impl SyndicrateService {
             let f = store
                 .get_feed(feed_id)?
                 .ok_or_else(|| SyndicrateError::NotFound(format!("feed {feed_id}")))?;
-            let items = store.list_items(feed_id, limit, offset, since)?;
+            let items = store.list_items(feed_id, limit, offset, since, until)?;
             (f, items)
         };
 
@@ -497,11 +515,12 @@ impl SyndicrateService {
         &self,
         tag: Option<&str>,
         since: Option<i64>,
+        until: Option<i64>,
         limit: usize,
         offset: usize,
         refresh_stale: bool,
     ) -> Result<DigestResponse> {
-        self.evict_expired_internal()?;
+        self.maybe_evict_expired()?;
 
         let feeds = self.list_feeds(tag, None)?;
         let now = self.now();
@@ -510,6 +529,7 @@ impl SyndicrateService {
         let mut refresh_errors = 0usize;
 
         if refresh_stale {
+            let mut stale_feeds = Vec::new();
             for feed in &feeds {
                 let ttl = feed
                     .freshness_ttl_secs
@@ -522,15 +542,38 @@ impl SyndicrateService {
                     cache_hits += 1;
                 } else {
                     self.telemetry.record_cache_miss();
-                    match self.refresh_feed_internal(feed).await {
-                        Ok(_) => feeds_refreshed += 1,
-                        Err(err) => {
+                    stale_feeds.push(feed.clone());
+                }
+            }
+
+            if !stale_feeds.is_empty() {
+                let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_DIGEST_REFRESHES));
+                let mut join_set = JoinSet::new();
+                for feed in stale_feeds {
+                    let svc = self.clone();
+                    let sem = Arc::clone(&semaphore);
+                    join_set.spawn(async move {
+                        let _permit = sem.acquire_owned().await;
+                        let feed_id = feed.id;
+                        let res = svc.refresh_feed_internal(&feed).await;
+                        (feed_id, res)
+                    });
+                }
+
+                while let Some(joined) = join_set.join_next().await {
+                    match joined {
+                        Ok((_, Ok(_))) => feeds_refreshed += 1,
+                        Ok((feed_id, Err(err))) => {
                             refresh_errors += 1;
                             warn!(
-                                feed_id = feed.id,
+                                feed_id,
                                 error = %err,
                                 "digest refresh failed for feed; continuing with cached items"
                             );
+                        }
+                        Err(join_err) => {
+                            refresh_errors += 1;
+                            warn!(error = %join_err, "digest refresh task panicked");
                         }
                     }
                 }
@@ -539,7 +582,7 @@ impl SyndicrateService {
 
         let items = {
             let store = self.lock_store()?;
-            store.list_digest(tag, since, limit, offset)?
+            store.list_digest(tag, since, until, limit, offset)?
         };
 
         Ok(DigestResponse {
@@ -552,18 +595,20 @@ impl SyndicrateService {
     }
 
     /// Full-text search across cached articles and podcast episodes.
+    #[allow(clippy::too_many_arguments)]
     pub fn search_items(
         &self,
         query: &str,
         feed_id: Option<i64>,
         tag: Option<&str>,
         since: Option<i64>,
+        until: Option<i64>,
         limit: usize,
         offset: usize,
     ) -> Result<Vec<DigestItem>> {
-        self.evict_expired_internal()?;
+        self.maybe_evict_expired()?;
         let store = self.lock_store()?;
-        store.search_items(query, feed_id, tag, since, limit, offset)
+        store.search_items(query, feed_id, tag, since, until, limit, offset)
     }
 
     /// Search for podcasts using PodcastIndex (default) with automatic fallback to Apple iTunes Search API.
@@ -580,7 +625,7 @@ impl SyndicrateService {
             ));
         }
 
-        self.evict_expired_internal()?;
+        self.maybe_evict_expired()?;
 
         let max_results = max_results.clamp(1, 50);
         let cache_key = hash_identifier(&format!(
@@ -639,11 +684,24 @@ impl SyndicrateService {
         Ok(summary)
     }
 
+    /// Run retention eviction on read paths at most once per `sweep_interval_secs`.
+    fn maybe_evict_expired(&self) -> Result<PurgeSummary> {
+        let now = self.now();
+        let interval = self.config.sweep_interval_secs as i64;
+        let last = self.last_sweep_at.load(Ordering::Relaxed);
+        if last != i64::MIN && now.saturating_sub(last) < interval {
+            return Ok(PurgeSummary::default());
+        }
+        self.evict_expired_internal()
+    }
+
     /// Run scheduled retention eviction without clearing active feed subscriptions.
     pub fn evict_expired_internal(&self) -> Result<PurgeSummary> {
-        let cutoff = self.now().saturating_sub(self.config.retention_secs());
+        let now = self.now();
+        let cutoff = now.saturating_sub(self.config.retention_secs());
         let store = self.lock_store()?;
         let summary = store.purge_expired(cutoff)?;
+        self.last_sweep_at.store(now, Ordering::Relaxed);
         let total = (summary.items_deleted + summary.search_entries_deleted) as u64;
         if total > 0 {
             self.telemetry.record_evictions(total);

@@ -119,10 +119,12 @@ sequenceDiagram
 1. **Podcast Discovery (`search_podcasts`):** Checks local SQLite `search_cache` → queries PodcastIndex `/search/byterm` (`similar=true`, `fulltext=true`) when credentials are set → automatically falls back to Apple iTunes Search API if credentials are absent or PodcastIndex fails.
 2. **Feed Subscriptions & Refresh (`create_feed`, `read_feed`, `get_digest`):**
    - Validates URLs against SSRF rules before any outbound request.
-   - Serves cached SQLite items immediately when within `freshness_ttl_secs`.
+   - Serves cached SQLite items immediately when within `freshness_ttl_secs`, returning compact JSON with both Unix epoch `published_at` and RFC3339 UTC `published_at_iso` timestamps (`since`/`until` accept RFC3339 with timezone offsets, `YYYY-MM-DD`, Unix seconds, or relative windows like `24h`/`7d`).
+   - Reading tools (`get_digest`, `read_feed`, `search_items`, `preview_feed`) omit full `content_text` by default (`include_content=true` opts in) and support `include_summary=false` for compact headline/link/timestamp listings.
+   - `get_digest` refreshes stale feeds concurrently (bounded semaphore) rather than serially.
    - On refresh, indexed podcasts use PodcastIndex `/podcasts/byfeedurl` → `/episodes/byfeedid` (capturing Podcasting 2.0 transcripts, chapters, persons, season/episode numbers) and cache `podcastindex_id`.
    - Unindexed feeds (blogs, news, Atom, JSON Feed) or PodcastIndex errors fall back automatically to direct HTTP fetch with conditional `ETag` / `If-Modified-Since` (`304 Not Modified`) and stale-cache fallback on transient outages.
-3. **Privacy Model:** Logs never emit feed URLs, titles, search queries, or API secrets (URLs are logged only as `url#<sha256-prefix>`). Telemetry is strictly aggregate and local unless `SYNDICRATE_OTLP_ENDPOINT` is explicitly configured.
+3. **Privacy Model:** Logs never emit feed URLs, titles, search queries, or API secrets (URLs are logged only as `url#<sha256-prefix>`, and tool-call `INFO` logs record strictly `tool`, `duration_ms`, `payload_bytes`, and `is_error`). Telemetry is strictly aggregate and local unless `SYNDICRATE_OTLP_ENDPOINT` is explicitly configured.
 
 ## Upstream API Specifications
 
