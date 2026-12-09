@@ -398,12 +398,16 @@ async fn cache_first_conditional_304_refresh_stale_fallback_and_30_day_eviction(
     // Read within freshness TTL (t0 + 60s < 1800s): pure cache hit, zero extra HTTP calls
     clock.store(t0 + 60, Ordering::SeqCst);
     let r1 = service
-        .read_feed(feed.id, 10, 0, None, false)
+        .read_feed(feed.id, 10, 0, None, None, false)
         .await
         .unwrap();
     assert!(r1.from_cache);
     assert!(!r1.not_modified);
     assert_eq!(r1.items.len(), 1);
+    assert_eq!(
+        r1.items[0].published_at_iso.as_deref(),
+        Some("2026-12-08T10:00:00Z")
+    );
     assert_eq!(
         r1.items[0].audio_url.as_deref(),
         Some("https://cdn.example.com/sys-001.mp3")
@@ -413,7 +417,7 @@ async fn cache_first_conditional_304_refresh_stale_fallback_and_30_day_eviction(
     // Advance clock past freshness TTL (t0 + 2000s): triggers conditional GET -> 304 Not Modified
     clock.store(t0 + 2000, Ordering::SeqCst);
     let r2 = service
-        .read_feed(feed.id, 10, 0, None, false)
+        .read_feed(feed.id, 10, 0, None, None, false)
         .await
         .unwrap();
     assert!(r2.from_cache);
@@ -432,7 +436,10 @@ async fn cache_first_conditional_304_refresh_stale_fallback_and_30_day_eviction(
     );
 
     // Force refresh gets V2 with 2 episodes
-    let r3 = service.read_feed(feed.id, 10, 0, None, true).await.unwrap();
+    let r3 = service
+        .read_feed(feed.id, 10, 0, None, None, true)
+        .await
+        .unwrap();
     assert!(!r3.from_cache);
     assert!(!r3.not_modified);
     assert_eq!(r3.items.len(), 2);
@@ -441,7 +448,7 @@ async fn cache_first_conditional_304_refresh_stale_fallback_and_30_day_eviction(
     // Advance past freshness TTL again; upstream returns 503 -> serves stale cache gracefully!
     clock.store(t0 + 5000, Ordering::SeqCst);
     let r4 = service
-        .read_feed(feed.id, 10, 0, None, false)
+        .read_feed(feed.id, 10, 0, None, None, false)
         .await
         .unwrap();
     assert!(r4.from_cache);
@@ -522,7 +529,7 @@ async fn multi_format_digest_fts5_search_and_crud_lifecycle() {
 
     // Digest filtered by tag "rust" returns items from podcast + atom, ordered newest first
     let digest = service
-        .get_digest(Some("rust"), None, 10, 0, true)
+        .get_digest(Some("rust"), None, None, 10, 0, true)
         .await
         .unwrap();
     assert_eq!(digest.feeds_checked, 2);
@@ -533,13 +540,13 @@ async fn multi_format_digest_fts5_search_and_crud_lifecycle() {
 
     // FTS5 search finds items across RSS/Atom/JSON feeds
     let hits = service
-        .search_items("io_uring", None, Some("linux"), None, 10, 0)
+        .search_items("io_uring", None, Some("linux"), None, None, 10, 0)
         .unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].feed_id, f_atom.id);
 
     let db_hits = service
-        .search_items("FTS5", None, None, None, 10, 0)
+        .search_items("FTS5", None, None, None, None, 10, 0)
         .unwrap();
     assert_eq!(db_hits.len(), 1);
     assert_eq!(db_hits[0].feed_id, f_json.id);
@@ -561,7 +568,7 @@ async fn multi_format_digest_fts5_search_and_crud_lifecycle() {
     // Delete feed and verify items disappear from FTS5 search
     assert!(service.delete_feed(f_json.id).unwrap());
     assert!(service
-        .search_items("FTS5", None, None, None, 10, 0)
+        .search_items("FTS5", None, None, None, None, 10, 0)
         .unwrap()
         .is_empty());
 }
@@ -733,7 +740,10 @@ async fn privacy_preserving_telemetry_and_otlp_export_never_leak_pii() {
         )
         .await
         .unwrap();
-    let _ = service.read_feed(feed.id, 5, 0, None, false).await.unwrap();
+    let _ = service
+        .read_feed(feed.id, 5, 0, None, None, false)
+        .await
+        .unwrap();
 
     // Verify local telemetry snapshot contains zero PII
     let stats_json = serde_json::to_string(&service.stats().unwrap()).unwrap();
@@ -1029,6 +1039,10 @@ fn extract_tool_json(result: &rmcp::model::CallToolResult) -> serde_json::Value 
     let text = first["text"]
         .as_str()
         .expect("expected text content block from tool call");
+    assert!(
+        !text.contains("\n  "),
+        "expected compact JSON tool output without pretty indentation"
+    );
     serde_json::from_str(text).expect("expected valid JSON payload in tool response")
 }
 
@@ -1233,24 +1247,275 @@ async fn mcp_tool_schemas_document_relative_since_and_purge_cache_validator_rese
         "expected purge_cache.all description to document ETag/Last-Modified reset, got: {purge_all_desc:?}"
     );
 
-    // get_digest and search_items expose include_content boolean property
-    for tool_name in ["get_digest", "search_items"] {
+    // get_digest, search_items, read_feed, and preview_feed expose include_content, include_summary, and until
+    for tool_name in ["get_digest", "search_items", "read_feed", "preview_feed"] {
         let tool = find_tool(tool_name);
-        let prop = &tool["inputSchema"]["properties"]["include_content"];
+        let props = &tool["inputSchema"]["properties"];
+
+        let content_prop = &props["include_content"];
         assert_eq!(
-            prop["type"].as_str(),
+            content_prop["type"].as_str(),
             Some("boolean"),
-            "expected {tool_name}.include_content to be a boolean schema property, got: {prop}"
+            "expected {tool_name}.include_content to be a boolean schema property, got: {content_prop}"
         );
         assert!(
-            prop["description"]
+            content_prop["description"]
                 .as_str()
                 .unwrap_or_default()
                 .contains("content_text"),
-            "expected {tool_name}.include_content description to mention content_text, got: {prop}"
+            "expected {tool_name}.include_content description to mention content_text, got: {content_prop}"
+        );
+
+        let summary_prop = &props["include_summary"];
+        assert_eq!(
+            summary_prop["type"].as_str(),
+            Some("boolean"),
+            "expected {tool_name}.include_summary to be a boolean schema property, got: {summary_prop}"
+        );
+
+        assert!(
+            props.get("until").is_some(),
+            "expected {tool_name} to expose 'until' property"
         );
     }
 
     let _ = client.cancel().await;
     let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mcp_compact_payloads_iso_timestamps_read_feed_parity_and_date_bounds() {
+    let feed_server = MockServer::start().await;
+    let rich_json_feed = json!({
+        "version": "https://jsonfeed.org/version/1.1",
+        "title": "Apple Dispatch",
+        "home_page_url": "https://apple-dispatch.example.com/",
+        "items": [
+            {
+                "id": "ad-new",
+                "url": "https://apple-dispatch.example.com/dec9",
+                "title": "Dec 9 EST Story",
+                "summary": "Summary for Dec 9 story.",
+                "content_text": "Full body for Dec 9 story.",
+                "date_published": "2026-12-09T15:00:00Z"
+            },
+            {
+                "id": "ad-old",
+                "url": "https://apple-dispatch.example.com/dec8",
+                "title": "Dec 8 EST Story",
+                "summary": "Summary for Dec 8 story.",
+                "content_text": "Full body for Dec 8 story.",
+                "date_published": "2026-12-09T03:00:00Z" // 2026-12-08 22:00 EST
+            }
+        ]
+    });
+
+    Mock::given(method("GET"))
+        .and(path("/apple.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(rich_json_feed))
+        .mount(&feed_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(1_796_859_000));
+    let (service, _tel) = build_test_service(None, feed_server.uri(), false, 1024 * 1024, clock);
+    let feed = service
+        .create_feed(
+            format!("{}/apple.json", feed_server.uri()),
+            None,
+            vec!["apple".into()],
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+    use rmcp::ServiceExt as RmcpServiceExt;
+    let server = SyndicrateServer::new(service);
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server_handle = tokio::spawn(async move {
+        let running = server.serve(server_io).await.unwrap();
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.unwrap();
+
+    // 1. read_feed defaults to include_content=false and includes published_at_iso + summary
+    let read_default_args = json!({ "feed_id": feed.id }).as_object().cloned().unwrap();
+    let read_default = extract_tool_json(
+        &client
+            .call_tool(CallToolRequestParams::new("read_feed").with_arguments(read_default_args))
+            .await
+            .unwrap(),
+    );
+    let read_items = read_default["items"].as_array().unwrap();
+    assert_eq!(read_items.len(), 2);
+    assert_eq!(read_items[0]["published_at_iso"], "2026-12-09T15:00:00Z");
+    assert_eq!(read_items[0]["summary"], "Summary for Dec 9 story.");
+    assert!(read_items[0].get("content_text").is_none());
+
+    // 2. read_feed with include_content=true and include_summary=false
+    let read_custom_args = json!({
+        "feed_id": feed.id,
+        "include_summary": false,
+        "include_content": true
+    })
+    .as_object()
+    .cloned()
+    .unwrap();
+    let read_custom = extract_tool_json(
+        &client
+            .call_tool(CallToolRequestParams::new("read_feed").with_arguments(read_custom_args))
+            .await
+            .unwrap(),
+    );
+    let custom_items = read_custom["items"].as_array().unwrap();
+    assert!(custom_items[0].get("summary").is_none());
+    assert_eq!(
+        custom_items[0]["content_text"],
+        "Full body for Dec 9 story."
+    );
+
+    // 3. get_digest with EST midnight offset (`2026-12-09T00:00:00-05:00`) + include_summary=false
+    let digest_est_args = json!({
+        "tag": "apple",
+        "since": "2026-12-09T00:00:00-05:00",
+        "include_summary": false,
+        "refresh_stale": false
+    })
+    .as_object()
+    .cloned()
+    .unwrap();
+    let digest_est = extract_tool_json(
+        &client
+            .call_tool(CallToolRequestParams::new("get_digest").with_arguments(digest_est_args))
+            .await
+            .unwrap(),
+    );
+    let est_items = digest_est["items"].as_array().unwrap();
+    assert_eq!(est_items.len(), 1);
+    assert_eq!(est_items[0]["item"]["guid"], "ad-new");
+    assert_eq!(
+        est_items[0]["item"]["published_at_iso"],
+        "2026-12-09T15:00:00Z"
+    );
+    assert!(est_items[0]["item"].get("summary").is_none());
+    assert!(est_items[0]["item"].get("content_text").is_none());
+
+    // 4. get_digest with `until` isolates the earlier item
+    let digest_until_args = json!({
+        "tag": "apple",
+        "since": "2026-12-08",
+        "until": "2026-12-09T04:59:59Z",
+        "refresh_stale": false
+    })
+    .as_object()
+    .cloned()
+    .unwrap();
+    let digest_until = extract_tool_json(
+        &client
+            .call_tool(CallToolRequestParams::new("get_digest").with_arguments(digest_until_args))
+            .await
+            .unwrap(),
+    );
+    let until_items = digest_until["items"].as_array().unwrap();
+    assert_eq!(until_items.len(), 1);
+    assert_eq!(until_items[0]["item"]["guid"], "ad-old");
+
+    // 5. search_items supports include_summary=false and until filter
+    let search_args = json!({
+        "query": "Story",
+        "since": "2026-12-08",
+        "until": "2026-12-09T04:59:59Z",
+        "include_summary": false
+    })
+    .as_object()
+    .cloned()
+    .unwrap();
+    let search_resp = extract_tool_json(
+        &client
+            .call_tool(CallToolRequestParams::new("search_items").with_arguments(search_args))
+            .await
+            .unwrap(),
+    );
+    let s_items = search_resp["items"].as_array().unwrap();
+    assert_eq!(s_items.len(), 1);
+    assert_eq!(s_items[0]["item"]["guid"], "ad-old");
+    assert!(s_items[0]["item"].get("summary").is_none());
+
+    // 6. since > until fails cleanly with invalid_params
+    let bad_range_args = json!({
+        "since": "2026-12-10",
+        "until": "2026-12-09"
+    })
+    .as_object()
+    .cloned()
+    .unwrap();
+    let bad_err = client
+        .call_tool(CallToolRequestParams::new("get_digest").with_arguments(bad_range_args))
+        .await
+        .unwrap_err();
+    assert!(bad_err
+        .to_string()
+        .contains("'since' must not be after 'until'"));
+
+    let _ = client.cancel().await;
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn get_digest_refreshes_stale_feeds_concurrently() {
+    let feed_server = MockServer::start().await;
+
+    for i in 1..=4 {
+        let feed_json = json!({
+            "version": "https://jsonfeed.org/version/1.1",
+            "title": format!("Feed {i}"),
+            "items": [{
+                "id": format!("item-{i}"),
+                "title": format!("Story {i}"),
+                "date_published": "2026-12-09T12:00:00Z"
+            }]
+        });
+        Mock::given(method("GET"))
+            .and(path(format!("/feed-{i}.json")))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_json(feed_json)
+                    .set_delay(Duration::from_millis(250)),
+            )
+            .expect(1)
+            .mount(&feed_server)
+            .await;
+    }
+
+    let clock = Arc::new(AtomicI64::new(1_796_859_000));
+    let (service, _tel) = build_test_service(None, feed_server.uri(), false, 1024 * 1024, clock);
+
+    for i in 1..=4 {
+        service
+            .create_feed(
+                format!("{}/feed-{i}.json", feed_server.uri()),
+                Some(format!("Feed {i}")),
+                vec!["concurrent".into()],
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    let start = std::time::Instant::now();
+    let digest = service
+        .get_digest(Some("concurrent"), None, None, 20, 0, true)
+        .await
+        .unwrap();
+    let elapsed = start.elapsed();
+
+    assert_eq!(digest.feeds_checked, 4);
+    assert_eq!(digest.feeds_refreshed, 4);
+    assert_eq!(digest.refresh_errors, 0);
+    assert_eq!(digest.items.len(), 4);
+    assert!(
+        elapsed < Duration::from_millis(800),
+        "expected concurrent refresh (<800ms for 4x250ms feeds), took {elapsed:?}"
+    );
 }
