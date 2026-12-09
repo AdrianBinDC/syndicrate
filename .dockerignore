@@ -8,3 +8,4 @@ target/
 *.db-wal
 .DS_Store
 shakedown/
+docs/

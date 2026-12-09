@@ -2,6 +2,7 @@ extends: default
 
 ignore: |
   target/
+  docs/api/podcastindex-openapi.yaml
 
 rules:
   line-length:

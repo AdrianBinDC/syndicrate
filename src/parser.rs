@@ -115,6 +115,7 @@ pub fn parse_feed(bytes: &[u8]) -> Result<ParsedFeed> {
             audio_url,
             audio_mime,
             duration_secs,
+            ..Default::default()
         });
     }
 

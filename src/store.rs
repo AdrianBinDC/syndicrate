@@ -4,6 +4,7 @@ use std::path::Path;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
+use crate::clients::{PodcastPerson, PodcastTranscript};
 use crate::error::{Result, SyndicrateError};
 
 const SCHEMA: &str = r#"
@@ -17,6 +18,7 @@ CREATE TABLE IF NOT EXISTS feeds (
     description         TEXT,
     site_url            TEXT,
     feed_type           TEXT NOT NULL DEFAULT 'rss',
+    podcastindex_id     INTEGER,
     etag                TEXT,
     last_modified       TEXT,
     last_fetched_at     INTEGER,
@@ -34,19 +36,24 @@ CREATE TABLE IF NOT EXISTS feed_tags (
 CREATE INDEX IF NOT EXISTS idx_feed_tags_tag ON feed_tags(tag);
 
 CREATE TABLE IF NOT EXISTS items (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    feed_id       INTEGER NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
-    guid          TEXT NOT NULL,
-    title         TEXT NOT NULL,
-    link          TEXT,
-    author        TEXT,
-    summary       TEXT,
-    content_text  TEXT,
-    published_at  INTEGER,
-    audio_url     TEXT,
-    audio_mime    TEXT,
-    duration_secs INTEGER,
-    cached_at     INTEGER NOT NULL,
+    id               INTEGER PRIMARY KEY AUTOINCREMENT,
+    feed_id          INTEGER NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
+    guid             TEXT NOT NULL,
+    title            TEXT NOT NULL,
+    link             TEXT,
+    author           TEXT,
+    summary          TEXT,
+    content_text     TEXT,
+    published_at     INTEGER,
+    audio_url        TEXT,
+    audio_mime       TEXT,
+    duration_secs    INTEGER,
+    chapters_url     TEXT,
+    transcripts_json TEXT,
+    persons_json     TEXT,
+    season           INTEGER,
+    episode_number   INTEGER,
+    cached_at        INTEGER NOT NULL,
     UNIQUE(feed_id, guid)
 );
 
@@ -100,6 +107,8 @@ pub struct FeedRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub site_url: Option<String>,
     pub feed_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub podcastindex_id: Option<u64>,
     pub tags: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub etag: Option<String>,
@@ -156,10 +165,20 @@ pub struct ItemRecord {
     pub audio_mime: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapters_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transcripts: Vec<PodcastTranscript>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub persons: Vec<PodcastPerson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub season: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub episode_number: Option<u64>,
     pub cached_at: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct NewItem {
     pub guid: String,
     pub title: String,
@@ -171,6 +190,11 @@ pub struct NewItem {
     pub audio_url: Option<String>,
     pub audio_mime: Option<String>,
     pub duration_secs: Option<u64>,
+    pub chapters_url: Option<String>,
+    pub transcripts: Vec<PodcastTranscript>,
+    pub persons: Vec<PodcastPerson>,
+    pub season: Option<u64>,
+    pub episode_number: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -202,6 +226,7 @@ pub struct FetchMetadataUpdate<'a> {
     pub description: Option<&'a str>,
     pub site_url: Option<&'a str>,
     pub feed_type: Option<&'a str>,
+    pub podcastindex_id: Option<u64>,
     pub final_url: Option<&'a str>,
 }
 
@@ -231,7 +256,18 @@ impl Store {
 
     fn init(conn: Connection) -> Result<Self> {
         conn.execute_batch(SCHEMA)?;
+        Self::migrate(&conn)?;
         Ok(Self { conn })
+    }
+
+    fn migrate(conn: &Connection) -> Result<()> {
+        ensure_column(conn, "feeds", "podcastindex_id", "INTEGER")?;
+        ensure_column(conn, "items", "chapters_url", "TEXT")?;
+        ensure_column(conn, "items", "transcripts_json", "TEXT")?;
+        ensure_column(conn, "items", "persons_json", "TEXT")?;
+        ensure_column(conn, "items", "season", "INTEGER")?;
+        ensure_column(conn, "items", "episode_number", "INTEGER")?;
+        Ok(())
     }
 
     pub fn create_feed(&self, input: CreateFeedInput, now: i64) -> Result<FeedRecord> {
@@ -268,8 +304,8 @@ impl Store {
 
     pub fn get_feed(&self, id: i64) -> Result<Option<FeedRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, url, title, description, site_url, feed_type, etag, last_modified,
-                    last_fetched_at, freshness_ttl_secs, created_at, updated_at
+            "SELECT id, url, title, description, site_url, feed_type, podcastindex_id, etag,
+                    last_modified, last_fetched_at, freshness_ttl_secs, created_at, updated_at
              FROM feeds WHERE id = ?1",
         )?;
         let row = stmt
@@ -281,13 +317,16 @@ impl Store {
                     description: r.get(3)?,
                     site_url: r.get(4)?,
                     feed_type: r.get(5)?,
+                    podcastindex_id: r
+                        .get::<_, Option<i64>>(6)?
+                        .and_then(|v| u64::try_from(v).ok()),
                     tags: Vec::new(),
-                    etag: r.get(6)?,
-                    last_modified: r.get(7)?,
-                    last_fetched_at: r.get(8)?,
-                    freshness_ttl_secs: r.get::<_, Option<i64>>(9)?.map(|v| v as u64),
-                    created_at: r.get(10)?,
-                    updated_at: r.get(11)?,
+                    etag: r.get(7)?,
+                    last_modified: r.get(8)?,
+                    last_fetched_at: r.get(9)?,
+                    freshness_ttl_secs: r.get::<_, Option<i64>>(10)?.map(|v| v as u64),
+                    created_at: r.get(11)?,
+                    updated_at: r.get(12)?,
                 })
             })
             .optional()?;
@@ -392,12 +431,12 @@ impl Store {
 
         let tx = self.conn.unchecked_transaction()?;
         if url_changed {
-            // Reset HTTP validators when the URL changes so the next read fetches fresh data.
+            // Reset HTTP validators and PodcastIndex ID when the URL changes so the next read fetches fresh data.
             tx.execute(
                 "UPDATE feeds
                  SET url = ?1, title = ?2, description = ?3, feed_type = ?4,
-                     freshness_ttl_secs = ?5, etag = NULL, last_modified = NULL,
-                     last_fetched_at = NULL, updated_at = ?6
+                     freshness_ttl_secs = ?5, podcastindex_id = NULL, etag = NULL,
+                     last_modified = NULL, last_fetched_at = NULL, updated_at = ?6
                  WHERE id = ?7",
                 params![new_url, new_title, new_desc, new_type, new_ttl, now, id],
             )
@@ -453,6 +492,10 @@ impl Store {
         let description = meta.description.or(existing.description.as_deref());
         let site_url = meta.site_url.or(existing.site_url.as_deref());
         let feed_type = meta.feed_type.unwrap_or(&existing.feed_type);
+        let podcastindex_id: Option<i64> = meta
+            .podcastindex_id
+            .or(existing.podcastindex_id)
+            .and_then(|v| i64::try_from(v).ok());
         let etag = meta.etag.or(existing.etag.as_deref());
         let last_modified = meta.last_modified.or(existing.last_modified.as_deref());
         let url = meta.final_url.unwrap_or(&existing.url);
@@ -461,14 +504,16 @@ impl Store {
             .execute(
                 "UPDATE feeds
                  SET url = ?1, title = ?2, description = ?3, site_url = ?4, feed_type = ?5,
-                     etag = ?6, last_modified = ?7, last_fetched_at = ?8, updated_at = ?8
-                 WHERE id = ?9",
+                     podcastindex_id = ?6, etag = ?7, last_modified = ?8,
+                     last_fetched_at = ?9, updated_at = ?9
+                 WHERE id = ?10",
                 params![
                     url,
                     title,
                     description,
                     site_url,
                     feed_type,
+                    podcastindex_id,
                     etag,
                     last_modified,
                     now,
@@ -486,8 +531,9 @@ impl Store {
             let mut stmt = tx.prepare(
                 "INSERT INTO items (
                     feed_id, guid, title, link, author, summary, content_text,
-                    published_at, audio_url, audio_mime, duration_secs, cached_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                    published_at, audio_url, audio_mime, duration_secs,
+                    chapters_url, transcripts_json, persons_json, season, episode_number, cached_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                 ON CONFLICT(feed_id, guid) DO UPDATE SET
                     title = excluded.title,
                     link = excluded.link,
@@ -498,9 +544,24 @@ impl Store {
                     audio_url = excluded.audio_url,
                     audio_mime = excluded.audio_mime,
                     duration_secs = excluded.duration_secs,
+                    chapters_url = COALESCE(excluded.chapters_url, items.chapters_url),
+                    transcripts_json = COALESCE(excluded.transcripts_json, items.transcripts_json),
+                    persons_json = COALESCE(excluded.persons_json, items.persons_json),
+                    season = COALESCE(excluded.season, items.season),
+                    episode_number = COALESCE(excluded.episode_number, items.episode_number),
                     cached_at = excluded.cached_at",
             )?;
             for item in items {
+                let transcripts_json = if item.transcripts.is_empty() {
+                    None
+                } else {
+                    serde_json::to_string(&item.transcripts).ok()
+                };
+                let persons_json = if item.persons.is_empty() {
+                    None
+                } else {
+                    serde_json::to_string(&item.persons).ok()
+                };
                 stmt.execute(params![
                     feed_id,
                     item.guid,
@@ -513,6 +574,11 @@ impl Store {
                     item.audio_url,
                     item.audio_mime,
                     item.duration_secs.map(|d| d as i64),
+                    item.chapters_url,
+                    transcripts_json,
+                    persons_json,
+                    item.season.map(|s| s as i64),
+                    item.episode_number.map(|e| e as i64),
                     now
                 ])?;
                 count += 1;
@@ -534,7 +600,8 @@ impl Store {
 
         let mut stmt = self.conn.prepare(
             "SELECT id, feed_id, guid, title, link, author, summary, content_text,
-                    published_at, audio_url, audio_mime, duration_secs, cached_at
+                    published_at, audio_url, audio_mime, duration_secs,
+                    chapters_url, transcripts_json, persons_json, season, episode_number, cached_at
              FROM items
              WHERE feed_id = ?1
                AND (?2 IS NULL OR COALESCE(published_at, cached_at) >= ?2)
@@ -561,7 +628,8 @@ impl Store {
             let mut stmt = self.conn.prepare(
                 "SELECT i.id, i.feed_id, i.guid, i.title, i.link, i.author, i.summary,
                         i.content_text, i.published_at, i.audio_url, i.audio_mime,
-                        i.duration_secs, i.cached_at, f.title
+                        i.duration_secs, i.chapters_url, i.transcripts_json, i.persons_json,
+                        i.season, i.episode_number, i.cached_at, f.title
                  FROM items i
                  JOIN feeds f ON f.id = i.feed_id
                  JOIN feed_tags ft ON ft.feed_id = f.id
@@ -571,14 +639,15 @@ impl Store {
                  LIMIT ?3 OFFSET ?4",
             )?;
             let rows = stmt.query_map(params![t, since, limit, offset], |r| {
-                Ok((row_to_item(r)?, r.get::<_, String>(13)?))
+                Ok((row_to_item(r)?, r.get::<_, String>(18)?))
             })?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         } else {
             let mut stmt = self.conn.prepare(
                 "SELECT i.id, i.feed_id, i.guid, i.title, i.link, i.author, i.summary,
                         i.content_text, i.published_at, i.audio_url, i.audio_mime,
-                        i.duration_secs, i.cached_at, f.title
+                        i.duration_secs, i.chapters_url, i.transcripts_json, i.persons_json,
+                        i.season, i.episode_number, i.cached_at, f.title
                  FROM items i
                  JOIN feeds f ON f.id = i.feed_id
                  WHERE (?1 IS NULL OR COALESCE(i.published_at, i.cached_at) >= ?1)
@@ -586,7 +655,7 @@ impl Store {
                  LIMIT ?2 OFFSET ?3",
             )?;
             let rows = stmt.query_map(params![since, limit, offset], |r| {
-                Ok((row_to_item(r)?, r.get::<_, String>(13)?))
+                Ok((row_to_item(r)?, r.get::<_, String>(18)?))
             })?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
@@ -622,7 +691,8 @@ impl Store {
             let mut stmt = self.conn.prepare(
                 "SELECT i.id, i.feed_id, i.guid, i.title, i.link, i.author, i.summary,
                         i.content_text, i.published_at, i.audio_url, i.audio_mime,
-                        i.duration_secs, i.cached_at, f.title
+                        i.duration_secs, i.chapters_url, i.transcripts_json, i.persons_json,
+                        i.season, i.episode_number, i.cached_at, f.title
                  FROM items_fts fts
                  JOIN items i ON i.id = fts.rowid
                  JOIN feeds f ON f.id = i.feed_id
@@ -636,14 +706,15 @@ impl Store {
             )?;
             let rows = stmt
                 .query_map(params![fts_query, t, feed_id, since, limit, offset], |r| {
-                    Ok((row_to_item(r)?, r.get::<_, String>(13)?))
+                    Ok((row_to_item(r)?, r.get::<_, String>(18)?))
                 })?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         } else {
             let mut stmt = self.conn.prepare(
                 "SELECT i.id, i.feed_id, i.guid, i.title, i.link, i.author, i.summary,
                         i.content_text, i.published_at, i.audio_url, i.audio_mime,
-                        i.duration_secs, i.cached_at, f.title
+                        i.duration_secs, i.chapters_url, i.transcripts_json, i.persons_json,
+                        i.season, i.episode_number, i.cached_at, f.title
                  FROM items_fts fts
                  JOIN items i ON i.id = fts.rowid
                  JOIN feeds f ON f.id = i.feed_id
@@ -654,7 +725,7 @@ impl Store {
                  LIMIT ?4 OFFSET ?5",
             )?;
             let rows = stmt.query_map(params![fts_query, feed_id, since, limit, offset], |r| {
-                Ok((row_to_item(r)?, r.get::<_, String>(13)?))
+                Ok((row_to_item(r)?, r.get::<_, String>(18)?))
             })?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
@@ -786,7 +857,31 @@ fn map_feed_url_unique_err(err: rusqlite::Error) -> SyndicrateError {
     }
 }
 
+fn ensure_column(conn: &Connection, table: &str, column: &str, col_type: &str) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let existing: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if !existing.iter().any(|c| c == column) {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {col_type}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 fn row_to_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRecord> {
+    let transcripts_json: Option<String> = r.get(13)?;
+    let persons_json: Option<String> = r.get(14)?;
+    let transcripts: Vec<PodcastTranscript> = transcripts_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    let persons: Vec<PodcastPerson> = persons_json
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
     Ok(ItemRecord {
         id: r.get(0)?,
         feed_id: r.get(1)?,
@@ -799,8 +894,19 @@ fn row_to_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRecord> {
         published_at: r.get(8)?,
         audio_url: r.get(9)?,
         audio_mime: r.get(10)?,
-        duration_secs: r.get::<_, Option<i64>>(11)?.map(|v| v as u64),
-        cached_at: r.get(12)?,
+        duration_secs: r
+            .get::<_, Option<i64>>(11)?
+            .and_then(|v| u64::try_from(v).ok()),
+        chapters_url: r.get(12)?,
+        transcripts,
+        persons,
+        season: r
+            .get::<_, Option<i64>>(15)?
+            .and_then(|v| u64::try_from(v).ok()),
+        episode_number: r
+            .get::<_, Option<i64>>(16)?
+            .and_then(|v| u64::try_from(v).ok()),
+        cached_at: r.get(17)?,
     })
 }
 
@@ -929,9 +1035,7 @@ mod tests {
                 summary: Some("Deep dive into Tokio runtimes".into()),
                 content_text: Some("Zero-cost abstractions and futures".into()),
                 published_at: Some(1_000),
-                audio_url: None,
-                audio_mime: None,
-                duration_secs: None,
+                ..Default::default()
             },
             NewItem {
                 guid: "ep-2".into(),
@@ -941,9 +1045,7 @@ mod tests {
                 summary: Some("Historical archive item".into()),
                 content_text: None,
                 published_at: Some(500),
-                audio_url: None,
-                audio_mime: None,
-                duration_secs: None,
+                ..Default::default()
             },
         ];
 
@@ -1024,5 +1126,86 @@ mod tests {
             }
             other => panic!("expected Conflict, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn migrates_v1_database_schema_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy.db");
+
+        // Create a pre-Issue-#2 database without podcastindex_id or Podcasting 2.0 item columns
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                r#"
+                CREATE TABLE feeds (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    url TEXT NOT NULL UNIQUE,
+                    title TEXT NOT NULL,
+                    description TEXT,
+                    site_url TEXT,
+                    feed_type TEXT NOT NULL DEFAULT 'rss',
+                    etag TEXT,
+                    last_modified TEXT,
+                    last_fetched_at INTEGER,
+                    freshness_ttl_secs INTEGER,
+                    created_at INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL
+                );
+                CREATE TABLE feed_tags (
+                    feed_id INTEGER NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
+                    tag TEXT NOT NULL,
+                    PRIMARY KEY (feed_id, tag)
+                );
+                CREATE TABLE items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    feed_id INTEGER NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
+                    guid TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    link TEXT,
+                    author TEXT,
+                    summary TEXT,
+                    content_text TEXT,
+                    published_at INTEGER,
+                    audio_url TEXT,
+                    audio_mime TEXT,
+                    duration_secs INTEGER,
+                    cached_at INTEGER NOT NULL,
+                    UNIQUE(feed_id, guid)
+                );
+                INSERT INTO feeds (url, title, feed_type, created_at, updated_at)
+                VALUES ('https://legacy.example/rss', 'Legacy Feed', 'podcast', 100, 100);
+                INSERT INTO items (feed_id, guid, title, cached_at)
+                VALUES (1, 'old-guid', 'Legacy Episode', 100);
+                "#,
+            )
+            .unwrap();
+        }
+
+        // Opening via Store::open migrates in place while preserving existing rows
+        let store = Store::open(&db_path).unwrap();
+        let feed = store.get_feed(1).unwrap().unwrap();
+        assert_eq!(feed.title, "Legacy Feed");
+        assert_eq!(feed.podcastindex_id, None);
+        let items = store.list_items(1, 10, 0, None).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].guid, "old-guid");
+        assert!(items[0].transcripts.is_empty());
+
+        // New columns can now be written and read back
+        store
+            .record_fetch_metadata(
+                1,
+                200,
+                FetchMetadataUpdate {
+                    podcastindex_id: Some(75075),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            store.get_feed(1).unwrap().unwrap().podcastindex_id,
+            Some(75075)
+        );
     }
 }

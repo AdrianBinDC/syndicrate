@@ -29,6 +29,10 @@ All tests use mocked HTTP servers (`wiremock`) and in-memory SQLite (zero live n
 cargo test
 ```
 
+## Documentation
+
+See [docs/README.md](docs/README.md) for the codebase map, data flow overview, and upstream API specifications (including the PodcastIndex OpenAPI spec).
+
 ## License
 
 MIT — see [LICENSE](LICENSE).
