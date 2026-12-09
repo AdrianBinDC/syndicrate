@@ -1,5 +1,6 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use http::Request;
 use rmcp::handler::server::ServerHandler;
@@ -15,7 +16,7 @@ use syndicrate::clients::podcastindex::{compute_auth_hash, PodcastIndexClient};
 use syndicrate::clients::{FallbackPodcastDirectory, PodcastDirectory};
 use syndicrate::config::Config;
 use syndicrate::error::SyndicrateError;
-use syndicrate::http::build_router;
+use syndicrate::http::{build_router, serve_http_with_shutdown};
 use syndicrate::server::SyndicrateServer;
 use syndicrate::service::{Clock, SyndicrateService};
 use syndicrate::store::{Store, UpdateFeedPatch};
@@ -970,4 +971,48 @@ async fn duplicate_create_feed_and_mcp_errors_preserve_context() {
 
     let _ = client.cancel().await;
     let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn http_server_serves_health_and_shuts_down_gracefully_on_signal() {
+    let clock = Arc::new(AtomicI64::new(1_796_700_000));
+    let (service, _tel) = build_test_service(
+        None,
+        "http://127.0.0.1:1".to_string(),
+        false,
+        1024 * 1024,
+        clock,
+    );
+    let server = SyndicrateServer::new(service);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server_handle = tokio::spawn(async move {
+        serve_http_with_shutdown(listener, server, async {
+            let _ = shutdown_rx.await;
+        })
+        .await
+        .map_err(|e| e.to_string())
+    });
+
+    // Verify /health responds with 200 OK before shutdown.
+    let client = reqwest::Client::new();
+    let resp = client
+        .get(format!("http://{addr}/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let body = resp.text().await.unwrap();
+    assert_eq!(body, r#"{"ok":true,"service":"syndicrate"}"#);
+
+    // Trigger graceful shutdown and verify the server exits promptly.
+    shutdown_tx.send(()).unwrap();
+    let joined = tokio::time::timeout(Duration::from_secs(2), server_handle)
+        .await
+        .expect("HTTP server did not shut down within 2 seconds")
+        .expect("HTTP server task panicked");
+    assert_eq!(joined, Ok(()));
 }
