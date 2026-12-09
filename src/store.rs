@@ -251,7 +251,8 @@ impl Store {
                 ttl,
                 now
             ],
-        )?;
+        )
+        .map_err(map_feed_url_unique_err)?;
         let feed_id = tx.last_insert_rowid();
         for tag in &normalized_tags {
             tx.execute(
@@ -399,7 +400,8 @@ impl Store {
                      last_fetched_at = NULL, updated_at = ?6
                  WHERE id = ?7",
                 params![new_url, new_title, new_desc, new_type, new_ttl, now, id],
-            )?;
+            )
+            .map_err(map_feed_url_unique_err)?;
         } else {
             tx.execute(
                 "UPDATE feeds
@@ -455,23 +457,25 @@ impl Store {
         let last_modified = meta.last_modified.or(existing.last_modified.as_deref());
         let url = meta.final_url.unwrap_or(&existing.url);
 
-        self.conn.execute(
-            "UPDATE feeds
-             SET url = ?1, title = ?2, description = ?3, site_url = ?4, feed_type = ?5,
-                 etag = ?6, last_modified = ?7, last_fetched_at = ?8, updated_at = ?8
-             WHERE id = ?9",
-            params![
-                url,
-                title,
-                description,
-                site_url,
-                feed_type,
-                etag,
-                last_modified,
-                now,
-                feed_id
-            ],
-        )?;
+        self.conn
+            .execute(
+                "UPDATE feeds
+                 SET url = ?1, title = ?2, description = ?3, site_url = ?4, feed_type = ?5,
+                     etag = ?6, last_modified = ?7, last_fetched_at = ?8, updated_at = ?8
+                 WHERE id = ?9",
+                params![
+                    url,
+                    title,
+                    description,
+                    site_url,
+                    feed_type,
+                    etag,
+                    last_modified,
+                    now,
+                    feed_id
+                ],
+            )
+            .map_err(map_feed_url_unique_err)?;
         Ok(())
     }
 
@@ -771,6 +775,17 @@ impl Store {
     }
 }
 
+fn map_feed_url_unique_err(err: rusqlite::Error) -> SyndicrateError {
+    match &err {
+        rusqlite::Error::SqliteFailure(code, _)
+            if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+        {
+            SyndicrateError::Conflict("feed URL is already subscribed".into())
+        }
+        _ => err.into(),
+    }
+}
+
 fn row_to_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRecord> {
     Ok(ItemRecord {
         id: r.get(0)?,
@@ -971,5 +986,43 @@ mod tests {
             .search_items("Tokio", None, None, None, 10, 0)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn duplicate_feed_url_returns_feed_specific_conflict() {
+        let store = Store::open_in_memory().unwrap();
+        let f1 = store
+            .create_feed(sample_feed("https://a.example/rss", "Alpha", &[]), 1000)
+            .unwrap();
+        let f2 = store
+            .create_feed(sample_feed("https://b.example/rss", "Beta", &[]), 1001)
+            .unwrap();
+
+        let create_dup = store
+            .create_feed(sample_feed("https://a.example/rss", "Dup", &[]), 1002)
+            .unwrap_err();
+        match create_dup {
+            SyndicrateError::Conflict(msg) => {
+                assert_eq!(msg, "feed URL is already subscribed");
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+
+        let update_dup = store
+            .update_feed(
+                f2.id,
+                UpdateFeedPatch {
+                    url: Some(f1.url),
+                    ..Default::default()
+                },
+                1003,
+            )
+            .unwrap_err();
+        match update_dup {
+            SyndicrateError::Conflict(msg) => {
+                assert_eq!(msg, "feed URL is already subscribed");
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
     }
 }

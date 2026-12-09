@@ -881,3 +881,93 @@ async fn mcp_server_capabilities_resources_and_http_health_work() {
     let _ = client.cancel().await;
     let _ = server_handle.await;
 }
+
+#[tokio::test]
+async fn duplicate_create_feed_and_mcp_errors_preserve_context() {
+    let feed_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/atom"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(ATOM_BLOG))
+        .mount(&feed_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(1_796_700_000));
+    let (service, _tel) = build_test_service(None, feed_server.uri(), false, 1024 * 1024, clock);
+    let url = format!("{}/atom", feed_server.uri());
+
+    service
+        .create_feed(url.clone(), None, vec![], None, true)
+        .await
+        .unwrap();
+
+    // Second subscription to the same URL should return a feed-specific Conflict error
+    let dup_err = service
+        .create_feed(url.clone(), None, vec![], None, false)
+        .await
+        .unwrap_err();
+    match &dup_err {
+        SyndicrateError::Conflict(msg) => {
+            assert!(
+                msg.contains("feed") && msg.contains("already subscribed"),
+                "expected feed-specific conflict message, got: {msg:?}"
+            );
+            assert!(
+                !msg.contains("unique key"),
+                "should not leak generic SQLite wording: {msg:?}"
+            );
+        }
+        other => panic!("expected SyndicrateError::Conflict, got {other:?}"),
+    }
+
+    let dup_mcp_err = rmcp::ErrorData::from(dup_err);
+    assert!(
+        dup_mcp_err.message.contains("already exists:")
+            && dup_mcp_err
+                .message
+                .contains("feed URL is already subscribed"),
+        "expected 'already exists:' prefix in MCP ErrorData, got: {:?}",
+        dup_mcp_err.message
+    );
+
+    // Also verify MCP tool errors over JSON-RPC wire preserve context
+    use rmcp::ServiceExt as RmcpServiceExt;
+    let server = SyndicrateServer::new(service);
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server_handle = tokio::spawn(async move {
+        let running = server.serve(server_io).await.unwrap();
+        let _ = running.waiting().await;
+    });
+
+    let client = ().serve(client_io).await.unwrap();
+
+    let missing_args = serde_json::json!({ "feed_id": 999999 })
+        .as_object()
+        .cloned()
+        .unwrap();
+    let missing_err = client
+        .call_tool(CallToolRequestParams::new("get_feed").with_arguments(missing_args))
+        .await
+        .unwrap_err();
+    let missing_msg = missing_err.to_string();
+    assert!(
+        missing_msg.contains("not found: feed 999999"),
+        "expected 'not found: feed 999999' over MCP wire, got: {missing_msg}"
+    );
+
+    let dup_args = serde_json::json!({ "url": url, "fetch_now": false })
+        .as_object()
+        .cloned()
+        .unwrap();
+    let dup_wire_err = client
+        .call_tool(CallToolRequestParams::new("create_feed").with_arguments(dup_args))
+        .await
+        .unwrap_err();
+    let dup_wire_msg = dup_wire_err.to_string();
+    assert!(
+        dup_wire_msg.contains("already exists: feed URL is already subscribed"),
+        "expected 'already exists: feed URL is already subscribed' over MCP wire, got: {dup_wire_msg}"
+    );
+
+    let _ = client.cancel().await;
+    let _ = server_handle.await;
+}

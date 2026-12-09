@@ -48,13 +48,77 @@ impl From<rusqlite::Error> for SyndicrateError {
 
 impl From<SyndicrateError> for rmcp::ErrorData {
     fn from(err: SyndicrateError) -> Self {
+        let message = err.to_string();
         match err {
-            SyndicrateError::InvalidInput(msg) | SyndicrateError::UnsafeUrl(msg) => {
-                rmcp::ErrorData::invalid_params(msg, None)
-            }
-            SyndicrateError::NotFound(msg) => rmcp::ErrorData::resource_not_found(msg, None),
-            SyndicrateError::Conflict(msg) => rmcp::ErrorData::invalid_params(msg, None),
-            other => rmcp::ErrorData::internal_error(other.to_string(), None),
+            SyndicrateError::InvalidInput(_)
+            | SyndicrateError::UnsafeUrl(_)
+            | SyndicrateError::Conflict(_) => rmcp::ErrorData::invalid_params(message, None),
+            SyndicrateError::NotFound(_) => rmcp::ErrorData::resource_not_found(message, None),
+            _ => rmcp::ErrorData::internal_error(message, None),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmcp::model::ErrorCode;
+
+    #[test]
+    fn mcp_error_data_preserves_not_found_context() {
+        let err = rmcp::ErrorData::from(SyndicrateError::NotFound("feed 999999".into()));
+        assert_eq!(err.code, ErrorCode::RESOURCE_NOT_FOUND);
+        assert!(
+            err.message.contains("not found") && err.message.contains("feed 999999"),
+            "expected 'not found' context and detail, got: {:?}",
+            err.message
+        );
+        assert_eq!(err.message.as_ref(), "not found: feed 999999");
+    }
+
+    #[test]
+    fn mcp_error_data_preserves_unsafe_url_context() {
+        let err = rmcp::ErrorData::from(SyndicrateError::UnsafeUrl("local host blocked".into()));
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert!(
+            err.message.contains("unsafe or disallowed URL")
+                && err.message.contains("local host blocked"),
+            "expected 'unsafe or disallowed URL' context and detail, got: {:?}",
+            err.message
+        );
+        assert_eq!(
+            err.message.as_ref(),
+            "unsafe or disallowed URL: local host blocked"
+        );
+    }
+
+    #[test]
+    fn mcp_error_data_preserves_conflict_context() {
+        let err = rmcp::ErrorData::from(SyndicrateError::Conflict(
+            "feed URL is already subscribed".into(),
+        ));
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert!(
+            err.message.contains("already exists")
+                && err.message.contains("feed URL is already subscribed"),
+            "expected 'already exists' context and detail, got: {:?}",
+            err.message
+        );
+        assert_eq!(
+            err.message.as_ref(),
+            "already exists: feed URL is already subscribed"
+        );
+    }
+
+    #[test]
+    fn mcp_error_data_preserves_invalid_input_context() {
+        let err = rmcp::ErrorData::from(SyndicrateError::InvalidInput(
+            "search query must not be empty".into(),
+        ));
+        assert_eq!(err.code, ErrorCode::INVALID_PARAMS);
+        assert_eq!(
+            err.message.as_ref(),
+            "invalid input: search query must not be empty"
+        );
     }
 }
