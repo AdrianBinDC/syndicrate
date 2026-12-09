@@ -1,0 +1,855 @@
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Arc;
+
+use http::Request;
+use rmcp::handler::server::ServerHandler;
+use rmcp::model::{CallToolRequestParams, ReadResourceRequestParams, ResourceContents};
+use serde_json::json;
+use tower::ServiceExt;
+use wiremock::matchers::{header, header_exists, method, path, query_param};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+use syndicrate::clients::apple::ApplePodcastsClient;
+use syndicrate::clients::feed::ReqwestFeedFetcher;
+use syndicrate::clients::podcastindex::{compute_auth_hash, PodcastIndexClient};
+use syndicrate::clients::{FallbackPodcastDirectory, PodcastDirectory};
+use syndicrate::config::Config;
+use syndicrate::error::SyndicrateError;
+use syndicrate::http::build_router;
+use syndicrate::server::SyndicrateServer;
+use syndicrate::service::{Clock, SyndicrateService};
+use syndicrate::store::{Store, UpdateFeedPatch};
+use syndicrate::telemetry::Telemetry;
+
+const RSS_PODCAST_V1: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+  <channel>
+    <title>Systems Cast</title>
+    <link>https://systemscast.example.com</link>
+    <description>Deep dives into Rust and distributed systems.</description>
+    <item>
+      <guid>sys-001</guid>
+      <title>Memory Safety in Practice</title>
+      <link>https://systemscast.example.com/1</link>
+      <author>Alice</author>
+      <pubDate>Tue, 08 Dec 2026 10:00:00 GMT</pubDate>
+      <description><![CDATA[<p>Exploring <b>borrow checker</b> patterns.</p>]]></description>
+      <enclosure url="https://cdn.example.com/sys-001.mp3" length="50000" type="audio/mpeg" />
+      <itunes:duration>2400</itunes:duration>
+    </item>
+  </channel>
+</rss>"#;
+
+const RSS_PODCAST_V2: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+  <channel>
+    <title>Systems Cast</title>
+    <link>https://systemscast.example.com</link>
+    <description>Deep dives into Rust and distributed systems.</description>
+    <item>
+      <guid>sys-002</guid>
+      <title>Zero-Copy Parsing with Tokio</title>
+      <link>https://systemscast.example.com/2</link>
+      <author>Alice</author>
+      <pubDate>Tue, 08 Dec 2026 15:00:00 GMT</pubDate>
+      <description><![CDATA[<p>Streaming bytes efficiently.</p>]]></description>
+      <enclosure url="https://cdn.example.com/sys-002.mp3" length="60000" type="audio/mpeg" />
+      <itunes:duration>1800</itunes:duration>
+    </item>
+    <item>
+      <guid>sys-001</guid>
+      <title>Memory Safety in Practice</title>
+      <link>https://systemscast.example.com/1</link>
+      <author>Alice</author>
+      <pubDate>Tue, 08 Dec 2026 10:00:00 GMT</pubDate>
+      <description><![CDATA[<p>Exploring <b>borrow checker</b> patterns.</p>]]></description>
+      <enclosure url="https://cdn.example.com/sys-001.mp3" length="50000" type="audio/mpeg" />
+      <itunes:duration>2400</itunes:duration>
+    </item>
+  </channel>
+</rss>"#;
+
+const ATOM_BLOG: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>Kernel Notes</title>
+  <link href="https://kernel.example.com/"/>
+  <entry>
+    <id>kn-1</id>
+    <title>io_uring Schedulers</title>
+    <link href="https://kernel.example.com/io-uring"/>
+    <author><name>Bob</name></author>
+    <updated>2026-12-08T12:00:00Z</updated>
+    <summary>Low-latency Linux I/O with Rust bindings.</summary>
+  </entry>
+</feed>"#;
+
+const JSON_FEED: &str = r#"{
+  "version": "https://jsonfeed.org/version/1.1",
+  "title": "Release Radar",
+  "home_page_url": "https://releases.example.com/",
+  "items": [
+    {
+      "id": "rel-1",
+      "url": "https://releases.example.com/sqlite",
+      "title": "SQLite FTS5 Tips",
+      "content_text": "Fast full-text search inside embedded databases.",
+      "date_published": "2026-12-08T09:00:00Z"
+    }
+  ]
+}"#;
+
+fn build_test_service(
+    podcastindex_url: Option<String>,
+    apple_url: String,
+    enforce_ssrf: bool,
+    max_response_bytes: usize,
+    now_clock: Arc<AtomicI64>,
+) -> (SyndicrateService, Arc<Telemetry>) {
+    let config = Config {
+        enforce_ssrf_guard: enforce_ssrf,
+        max_response_bytes,
+        freshness_ttl_secs: 1800, // 30 minutes
+        retention_days: 30,
+        user_agent: "syndicrate-test/0.1".to_string(),
+        ..Default::default()
+    };
+
+    let telemetry = Arc::new(Telemetry::new(false));
+    let store = Store::open_in_memory().unwrap();
+    let fetcher = Arc::new(
+        ReqwestFeedFetcher::new(
+            config.user_agent.clone(),
+            5,
+            config.max_response_bytes,
+            config.enforce_ssrf_guard,
+        )
+        .unwrap(),
+    );
+
+    let primary: Option<Arc<dyn PodcastDirectory>> = podcastindex_url.map(|base| {
+        Arc::new(
+            PodcastIndexClient::new(
+                base,
+                "test-pi-key".to_string(),
+                "test-pi-secret".to_string(),
+                config.user_agent.clone(),
+                5,
+            )
+            .unwrap(),
+        ) as Arc<dyn PodcastDirectory>
+    });
+
+    let fallback: Arc<dyn PodcastDirectory> =
+        Arc::new(ApplePodcastsClient::new(apple_url, config.user_agent.clone(), 5).unwrap());
+
+    let directory = Arc::new(FallbackPodcastDirectory::new(
+        primary,
+        fallback,
+        Arc::clone(&telemetry),
+    ));
+
+    let clock_clone = Arc::clone(&now_clock);
+    let clock: Clock = Arc::new(move || clock_clone.load(Ordering::SeqCst));
+
+    let service = SyndicrateService::with_clock(
+        config,
+        store,
+        fetcher,
+        directory,
+        Arc::clone(&telemetry),
+        clock,
+    );
+    (service, telemetry)
+}
+
+#[tokio::test]
+async fn podcastindex_primary_sends_valid_sha1_headers_and_caches_results() {
+    let pi_server = MockServer::start().await;
+    let apple_server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/search/byterm"))
+        .and(query_param("q", "rust"))
+        .and(query_param("max", "5"))
+        .and(header("X-Auth-Key", "test-pi-key"))
+        .and(header("User-Agent", "syndicrate-test/0.1"))
+        .and(header_exists("X-Auth-Date"))
+        .and(header_exists("Authorization"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "true",
+            "feeds": [
+                {
+                    "id": 4242,
+                    "title": "Rustacean Station",
+                    "url": "https://rustacean-station.org/podcast.rss",
+                    "link": "https://rustacean-station.org",
+                    "description": "Community Rust podcast",
+                    "author": "Rust Community",
+                    "artwork": "https://rustacean-station.org/art.png",
+                    "itunesId": 1476444625,
+                    "language": "en",
+                    "episodeCount": 120,
+                    "categories": { "102": "Technology", "105": "Software How-To" }
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&pi_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(1_796_700_000));
+    let (service, _tel) = build_test_service(
+        Some(pi_server.uri()),
+        apple_server.uri(),
+        false,
+        1024 * 1024,
+        clock,
+    );
+
+    // First search hits mocked PodcastIndex
+    let first = service.search_podcasts("rust", 5, false).await.unwrap();
+    assert_eq!(first.provider, "podcastindex");
+    assert!(!first.fallback_used);
+    assert!(!first.from_cache);
+    assert_eq!(first.results.len(), 1);
+    assert_eq!(first.results[0].title, "Rustacean Station");
+    assert_eq!(first.results[0].podcastindex_id, Some(4242));
+
+    // Verify exact SHA-1 signature header received by wiremock
+    let received = pi_server.received_requests().await.unwrap();
+    assert_eq!(received.len(), 1);
+    let auth_date: u64 = received[0]
+        .headers
+        .get("X-Auth-Date")
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let auth_header = received[0]
+        .headers
+        .get("Authorization")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert_eq!(
+        auth_header,
+        compute_auth_hash("test-pi-key", "test-pi-secret", auth_date)
+    );
+
+    // Second identical search hits local SQLite cache (Mock::expect(1) verifies no second HTTP call)
+    let second = service.search_podcasts("rust", 5, false).await.unwrap();
+    assert!(second.from_cache);
+    assert_eq!(second.provider, "podcastindex");
+    assert_eq!(second.results, first.results);
+}
+
+#[tokio::test]
+async fn podcast_search_falls_back_to_apple_on_podcastindex_failure_and_missing_creds() {
+    let pi_server = MockServer::start().await;
+    let apple_server = MockServer::start().await;
+
+    // PodcastIndex returns 503 Service Unavailable
+    Mock::given(method("GET"))
+        .and(path("/search/byterm"))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&pi_server)
+        .await;
+
+    // Apple iTunes Search returns valid results
+    Mock::given(method("GET"))
+        .and(path("/search"))
+        .and(query_param("media", "podcast"))
+        .and(query_param("entity", "podcast"))
+        .and(query_param("term", "systems"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "resultCount": 1,
+            "results": [
+                {
+                    "collectionId": 999888,
+                    "collectionName": "Oxide and Friends",
+                    "artistName": "Oxide Computer",
+                    "feedUrl": "https://feeds.transistor.fm/oxide-and-friends",
+                    "collectionViewUrl": "https://podcasts.apple.com/podcast/id999888",
+                    "artworkUrl600": "https://example.com/art600.jpg",
+                    "trackCount": 200,
+                    "genres": ["Technology", "Podcasts"]
+                }
+            ]
+        })))
+        .expect(2)
+        .mount(&apple_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(1_796_700_000));
+
+    // Case 1: PodcastIndex configured but fails -> falls back to Apple
+    let (service_with_pi, _tel) = build_test_service(
+        Some(pi_server.uri()),
+        apple_server.uri(),
+        false,
+        1024 * 1024,
+        Arc::clone(&clock),
+    );
+    let resp = service_with_pi
+        .search_podcasts("systems", 5, false)
+        .await
+        .unwrap();
+    assert_eq!(resp.provider, "apple");
+    assert!(resp.fallback_used);
+    assert_eq!(resp.results.len(), 1);
+    assert_eq!(resp.results[0].title, "Oxide and Friends");
+    assert_eq!(resp.results[0].categories, vec!["Technology"]);
+
+    let stats = service_with_pi.stats().unwrap();
+    assert_eq!(stats.network.provider_fallbacks, 1);
+    assert_eq!(stats.providers.get("apple"), Some(&1));
+
+    // Case 2: No PodcastIndex credentials at all -> directly uses Apple fallback
+    let (service_no_pi, _tel2) = build_test_service(
+        None,
+        apple_server.uri(),
+        false,
+        1024 * 1024,
+        clock,
+    );
+    let resp2 = service_no_pi
+        .search_podcasts("systems", 5, false)
+        .await
+        .unwrap();
+    assert_eq!(resp2.provider, "apple");
+    assert!(resp2.fallback_used);
+    assert_eq!(resp2.results.len(), 1);
+}
+
+#[tokio::test]
+async fn cache_first_conditional_304_refresh_stale_fallback_and_30_day_eviction() {
+    let feed_server = MockServer::start().await;
+    let apple_server = MockServer::start().await;
+
+    // Initial fetch returns V1 with ETag + Last-Modified
+    Mock::given(method("GET"))
+        .and(path("/podcast.xml"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("ETag", "\"v1-etag\"")
+                .insert_header("Last-Modified", "Tue, 08 Dec 2026 10:00:00 GMT")
+                .set_body_string(RSS_PODCAST_V1),
+        )
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&feed_server)
+        .await;
+
+    // Next conditional GET with matching ETag returns 304 Not Modified
+    Mock::given(method("GET"))
+        .and(path("/podcast.xml"))
+        .and(header("If-None-Match", "\"v1-etag\""))
+        .and(header_exists("If-Modified-Since"))
+        .respond_with(ResponseTemplate::new(304).insert_header("ETag", "\"v1-etag\""))
+        .up_to_n_times(1)
+        .with_priority(2)
+        .mount(&feed_server)
+        .await;
+
+    // Third GET returns V2 with a new episode
+    Mock::given(method("GET"))
+        .and(path("/podcast.xml"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("ETag", "\"v2-etag\"")
+                .set_body_string(RSS_PODCAST_V2),
+        )
+        .up_to_n_times(1)
+        .with_priority(3)
+        .mount(&feed_server)
+        .await;
+
+    // Fourth GET simulates upstream outage (503) to test graceful stale-cache fallback
+    Mock::given(method("GET"))
+        .and(path("/podcast.xml"))
+        .respond_with(ResponseTemplate::new(503))
+        .with_priority(4)
+        .mount(&feed_server)
+        .await;
+
+    let t0 = 1_796_700_000i64;
+    let clock = Arc::new(AtomicI64::new(t0));
+    let (service, _tel) = build_test_service(
+        None,
+        apple_server.uri(),
+        false,
+        1024 * 1024,
+        Arc::clone(&clock),
+    );
+
+    let feed_url = format!("{}/podcast.xml", feed_server.uri());
+    let feed = service
+        .create_feed(feed_url, None, vec!["podcasts".into(), "rust".into()], None, true)
+        .await
+        .unwrap();
+    assert_eq!(feed.title, "Systems Cast");
+    assert_eq!(feed.feed_type, "podcast");
+    assert_eq!(feed.etag.as_deref(), Some("\"v1-etag\""));
+
+    // Read within freshness TTL (t0 + 60s < 1800s): pure cache hit, zero extra HTTP calls
+    clock.store(t0 + 60, Ordering::SeqCst);
+    let r1 = service.read_feed(feed.id, 10, 0, None, false).await.unwrap();
+    assert!(r1.from_cache);
+    assert!(!r1.not_modified);
+    assert_eq!(r1.items.len(), 1);
+    assert_eq!(r1.items[0].audio_url.as_deref(), Some("https://cdn.example.com/sys-001.mp3"));
+    assert_eq!(feed_server.received_requests().await.unwrap().len(), 1);
+
+    // Advance clock past freshness TTL (t0 + 2000s): triggers conditional GET -> 304 Not Modified
+    clock.store(t0 + 2000, Ordering::SeqCst);
+    let r2 = service.read_feed(feed.id, 10, 0, None, false).await.unwrap();
+    assert!(r2.from_cache);
+    assert!(r2.not_modified);
+    assert_eq!(r2.items.len(), 1);
+    let reqs = feed_server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(
+        reqs[1]
+            .headers
+            .get("If-Modified-Since")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "Tue, 08 Dec 2026 10:00:00 GMT"
+    );
+
+    // Force refresh gets V2 with 2 episodes
+    let r3 = service.read_feed(feed.id, 10, 0, None, true).await.unwrap();
+    assert!(!r3.from_cache);
+    assert!(!r3.not_modified);
+    assert_eq!(r3.items.len(), 2);
+    assert_eq!(r3.items[0].guid, "sys-002");
+
+    // Advance past freshness TTL again; upstream returns 503 -> serves stale cache gracefully!
+    clock.store(t0 + 5000, Ordering::SeqCst);
+    let r4 = service.read_feed(feed.id, 10, 0, None, false).await.unwrap();
+    assert!(r4.from_cache);
+    assert!(r4.stale_fallback);
+    assert_eq!(r4.items.len(), 2);
+
+    // Advance 31 days past last cache time -> retention eviction clears expired items while keeping subscription!
+    clock.store(t0 + 5000 + (31 * 86_400), Ordering::SeqCst);
+    let evicted = service.purge_cache(false).unwrap();
+    assert_eq!(evicted.items_deleted, 2);
+    assert!(service.get_feed(feed.id).is_ok()); // Subscription preserved!
+
+    let stats = service.stats().unwrap();
+    assert_eq!(stats.cache.hits, 1);
+    assert_eq!(stats.cache.conditional_304, 1);
+    assert_eq!(stats.cache.evictions, 2);
+    assert_eq!(stats.store.unwrap().feeds, 1);
+}
+
+#[tokio::test]
+async fn multi_format_digest_fts5_search_and_crud_lifecycle() {
+    let feed_server = MockServer::start().await;
+    let apple_server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/rss"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(RSS_PODCAST_V1))
+        .mount(&feed_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/atom"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(ATOM_BLOG))
+        .mount(&feed_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/json"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(JSON_FEED))
+        .mount(&feed_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(1_796_740_000));
+    let (service, _tel) = build_test_service(
+        None,
+        apple_server.uri(),
+        false,
+        1024 * 1024,
+        clock,
+    );
+
+    let f_pod = service
+        .create_feed(
+            format!("{}/rss", feed_server.uri()),
+            None,
+            vec!["rust".into(), "podcasts".into()],
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    let f_atom = service
+        .create_feed(
+            format!("{}/atom", feed_server.uri()),
+            None,
+            vec!["rust".into(), "linux".into()],
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    let f_json = service
+        .create_feed(
+            format!("{}/json", feed_server.uri()),
+            None,
+            vec!["databases".into()],
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(f_pod.feed_type, "podcast");
+    assert_eq!(f_atom.feed_type, "atom");
+    assert_eq!(f_json.feed_type, "json");
+
+    // Digest filtered by tag "rust" returns items from podcast + atom, ordered newest first
+    let digest = service
+        .get_digest(Some("rust"), None, 10, 0, true)
+        .await
+        .unwrap();
+    assert_eq!(digest.feeds_checked, 2);
+    assert_eq!(digest.cache_hits, 2);
+    assert_eq!(digest.items.len(), 2);
+    assert_eq!(digest.items[0].item.guid, "kn-1"); // 12:00 UTC
+    assert_eq!(digest.items[1].item.guid, "sys-001"); // 10:00 UTC
+
+    // FTS5 search finds items across RSS/Atom/JSON feeds
+    let hits = service
+        .search_items("io_uring", None, Some("linux"), None, 10, 0)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].feed_id, f_atom.id);
+
+    let db_hits = service
+        .search_items("FTS5", None, None, None, 10, 0)
+        .unwrap();
+    assert_eq!(db_hits.len(), 1);
+    assert_eq!(db_hits[0].feed_id, f_json.id);
+
+    // Update feed tags and verify filtering updates
+    let updated = service
+        .update_feed(
+            f_json.id,
+            UpdateFeedPatch {
+                title: Some("SQLite Radar".into()),
+                tags: Some(vec!["rust".into(), "databases".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(updated.title, "SQLite Radar");
+    assert_eq!(service.list_feeds(Some("rust"), None).unwrap().len(), 3);
+
+    // Delete feed and verify items disappear from FTS5 search
+    assert!(service.delete_feed(f_json.id).unwrap());
+    assert!(service
+        .search_items("FTS5", None, None, None, 10, 0)
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn ssrf_guard_blocks_private_urls_and_malicious_redirects() {
+    let clock = Arc::new(AtomicI64::new(1_796_700_000));
+    let (service, _tel) = build_test_service(
+        None,
+        "http://127.0.0.1:1".to_string(),
+        true, // SSRF guard ON
+        1024 * 1024,
+        clock,
+    );
+
+    for bad in [
+        "http://127.0.0.1:8080/feed.xml",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://localhost/rss",
+        "file:///etc/passwd",
+        "http://10.0.0.1/internal.xml",
+    ] {
+        let err = service
+            .create_feed(bad.to_string(), None, vec![], None, false)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SyndicrateError::UnsafeUrl(_)), "expected UnsafeUrl for {bad}, got {err:?}");
+    }
+
+    let stats = service.stats().unwrap();
+    assert_eq!(stats.security.ssrf_blocks, 5);
+
+    // Also verify redirect handling: valid 301 updates feed URL, malicious redirect to file:// is blocked.
+    let feed_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/old-path"))
+        .respond_with(ResponseTemplate::new(301).insert_header("Location", "/new-path"))
+        .mount(&feed_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/new-path"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(ATOM_BLOG))
+        .mount(&feed_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/evil-redirect"))
+        .respond_with(ResponseTemplate::new(302).insert_header("Location", "file:///etc/passwd"))
+        .mount(&feed_server)
+        .await;
+
+    let clock2 = Arc::new(AtomicI64::new(1_796_700_000));
+    let (local_service, _t2) = build_test_service(
+        None,
+        feed_server.uri(),
+        false,
+        1024 * 1024,
+        clock2,
+    );
+    let redirected = local_service
+        .create_feed(
+            format!("{}/old-path", feed_server.uri()),
+            None,
+            vec![],
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(redirected.url.ends_with("/new-path"));
+
+    let evil_err = local_service
+        .create_feed(
+            format!("{}/evil-redirect", feed_server.uri()),
+            None,
+            vec![],
+            None,
+            true,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(evil_err, SyndicrateError::UnsafeUrl(_)));
+}
+
+#[tokio::test]
+async fn rejects_oversized_and_malformed_feeds_with_clean_rollback() {
+    let feed_server = MockServer::start().await;
+    let apple_server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/huge"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("x".repeat(4096)))
+        .mount(&feed_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/broken"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<html>not an rss feed</html>"))
+        .mount(&feed_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(1_796_700_000));
+    let (service, _tel) = build_test_service(
+        None,
+        apple_server.uri(),
+        false,
+        2048, // 2 KiB cap
+        clock,
+    );
+
+    let err_large = service
+        .create_feed(format!("{}/huge", feed_server.uri()), None, vec![], None, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(err_large, SyndicrateError::ResponseTooLarge { .. }));
+
+    let err_parse = service
+        .create_feed(format!("{}/broken", feed_server.uri()), None, vec![], None, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(err_parse, SyndicrateError::Parse(_)));
+
+    // Neither failed feed left an orphan subscription behind
+    assert!(service.list_feeds(None, None).unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn privacy_preserving_telemetry_and_otlp_export_never_leak_pii() {
+    let feed_server = MockServer::start().await;
+    let otlp_server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/private/secret-token-xyz987/feed.xml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(RSS_PODCAST_V1))
+        .mount(&feed_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/metrics"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&otlp_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(1_796_700_000));
+    let (service, telemetry) = build_test_service(
+        None,
+        feed_server.uri(),
+        false,
+        1024 * 1024,
+        clock,
+    );
+
+    let private_url = format!("{}/private/secret-token-xyz987/feed.xml", feed_server.uri());
+    let feed = service
+        .create_feed(private_url, Some("My Private Feed Title".into()), vec![], None, true)
+        .await
+        .unwrap();
+    let _ = service.read_feed(feed.id, 5, 0, None, false).await.unwrap();
+
+    // Verify local telemetry snapshot contains zero PII
+    let stats_json = serde_json::to_string(&service.stats().unwrap()).unwrap();
+    assert!(!stats_json.contains("secret-token-xyz987"));
+    assert!(!stats_json.contains("My Private Feed Title"));
+    assert!(!stats_json.contains("Systems Cast"));
+
+    // Export OTLP JSON to mock collector and inspect the wire payload
+    let client = reqwest::Client::new();
+    let exported = telemetry
+        .export_otlp(&client, &format!("{}/v1/metrics", otlp_server.uri()))
+        .await;
+    assert!(exported);
+
+    let otlp_reqs = otlp_server.received_requests().await.unwrap();
+    assert_eq!(otlp_reqs.len(), 1);
+    let body = String::from_utf8(otlp_reqs[0].body.clone()).unwrap();
+    assert!(body.contains("syndicrate.cache.hits"));
+    assert!(body.contains("strict-aggregate-no-pii"));
+    assert!(!body.contains("secret-token-xyz987"));
+    assert!(!body.contains("My Private Feed Title"));
+    assert!(!body.contains("Systems Cast"));
+}
+
+#[tokio::test]
+async fn mcp_server_capabilities_resources_and_http_health_work() {
+    let feed_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/atom"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(ATOM_BLOG))
+        .mount(&feed_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(1_796_700_000));
+    let (service, _tel) = build_test_service(
+        None,
+        feed_server.uri(),
+        false,
+        1024 * 1024,
+        clock,
+    );
+
+    let feed = service
+        .create_feed(format!("{}/atom", feed_server.uri()), None, vec!["tech".into()], None, true)
+        .await
+        .unwrap();
+
+    let server = SyndicrateServer::new(service);
+    let info = server.get_info();
+    assert!(info.capabilities.tools.is_some());
+    assert!(info.capabilities.resources.is_some());
+    assert!(info.instructions.as_deref().unwrap().contains("syndicrate"));
+
+    // Test Streamable HTTP /health endpoint
+    let app = build_router(server.clone());
+    let req = Request::builder()
+        .uri("/health")
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let resp = app.oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), http::StatusCode::OK);
+    let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(&body[..], br#"{"ok":true,"service":"syndicrate"}"#);
+
+    // Exercise MCP Resource reading directly via duplex in-memory client/server session
+    use rmcp::ServiceExt as RmcpServiceExt;
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server_handle = tokio::spawn(async move {
+        let running = server.serve(server_io).await.unwrap();
+        let _ = running.waiting().await;
+    });
+
+    let client = ().serve(client_io).await.unwrap();
+    let tools = client.list_all_tools().await.unwrap();
+    let tool_names: Vec<&str> = tools.iter().map(|t| t.name.as_ref()).collect();
+    for expected in [
+        "create_feed",
+        "list_feeds",
+        "get_feed",
+        "update_feed",
+        "delete_feed",
+        "read_feed",
+        "get_digest",
+        "search_items",
+        "search_podcasts",
+        "purge_cache",
+        "get_stats",
+    ] {
+        assert!(tool_names.contains(&expected), "missing tool {expected}: {tool_names:?}");
+    }
+
+    let resources = client.list_all_resources().await.unwrap();
+    let uris: Vec<&str> = resources.iter().map(|r| r.uri.as_str()).collect();
+    assert!(uris.contains(&"rss://feeds"));
+    assert!(uris.contains(&"rss://stats"));
+    let expected_feed_uri = format!("rss://feeds/{}/items", feed.id);
+    assert!(uris.contains(&expected_feed_uri.as_str()));
+
+    let templates = client.list_all_resource_templates().await.unwrap();
+    assert_eq!(templates.len(), 1);
+    assert_eq!(templates[0].uri_template, "rss://feeds/{id}/items");
+
+    let read_res = client
+        .read_resource(ReadResourceRequestParams::new(expected_feed_uri))
+        .await
+        .unwrap();
+    assert_eq!(read_res.contents.len(), 1);
+    match &read_res.contents[0] {
+        ResourceContents::TextResourceContents { text, mime_type, .. } => {
+            assert_eq!(mime_type.as_deref(), Some("application/json"));
+            assert!(text.contains("io_uring Schedulers"));
+        }
+        other => panic!("unexpected resource content: {other:?}"),
+    }
+
+    // Exercise MCP tool execution over the JSON-RPC wire protocol
+    let stats_call = client
+        .call_tool(CallToolRequestParams::new("get_stats"))
+        .await
+        .unwrap();
+    assert!(!stats_call.is_error.unwrap_or(false));
+    let stats_json = serde_json::to_string(&stats_call.content).unwrap();
+    assert!(stats_json.contains("strict-aggregate-no-pii"));
+
+    let search_args = serde_json::json!({ "query": "io_uring" })
+        .as_object()
+        .cloned()
+        .unwrap();
+    let search_call = client
+        .call_tool(CallToolRequestParams::new("search_items").with_arguments(search_args))
+        .await
+        .unwrap();
+    assert!(!search_call.is_error.unwrap_or(false));
+    let search_json = serde_json::to_string(&search_call.content).unwrap();
+    assert!(search_json.contains("io_uring Schedulers"));
+
+    let _ = client.cancel().await;
+    let _ = server_handle.await;
+}

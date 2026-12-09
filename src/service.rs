@@ -1,0 +1,554 @@
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use tracing::{debug, info, warn};
+
+use crate::clients::{FeedFetchOutcome, FeedFetcher, PodcastDirectory, PodcastSearchResponse};
+use crate::config::Config;
+use crate::error::{Result, SyndicrateError};
+use crate::parser::parse_feed;
+use crate::security::{hash_identifier, redact_url, validate_feed_url};
+use crate::store::{
+    CreateFeedInput, DigestItem, FeedRecord, FetchMetadataUpdate, ItemRecord, PurgeSummary, Store,
+    UpdateFeedPatch,
+};
+use crate::telemetry::{Telemetry, TelemetrySnapshot};
+
+pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+pub fn system_clock() -> Clock {
+    Arc::new(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReadFeedResponse {
+    pub feed: FeedRecord,
+    pub from_cache: bool,
+    pub not_modified: bool,
+    pub stale_fallback: bool,
+    pub items: Vec<ItemRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DigestResponse {
+    pub feeds_checked: usize,
+    pub feeds_refreshed: usize,
+    pub cache_hits: usize,
+    pub refresh_errors: usize,
+    pub items: Vec<DigestItem>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PodcastSearchToolResponse {
+    pub provider: String,
+    pub fallback_used: bool,
+    pub from_cache: bool,
+    pub results: Vec<crate::clients::PodcastSearchResult>,
+}
+
+#[derive(Clone)]
+pub struct SyndicrateService {
+    config: Config,
+    store: Arc<Mutex<Store>>,
+    fetcher: Arc<dyn FeedFetcher>,
+    directory: Arc<dyn PodcastDirectory>,
+    telemetry: Arc<Telemetry>,
+    clock: Clock,
+}
+
+impl SyndicrateService {
+    pub fn new(
+        config: Config,
+        store: Store,
+        fetcher: Arc<dyn FeedFetcher>,
+        directory: Arc<dyn PodcastDirectory>,
+        telemetry: Arc<Telemetry>,
+    ) -> Self {
+        Self::with_clock(config, store, fetcher, directory, telemetry, system_clock())
+    }
+
+    pub fn with_clock(
+        config: Config,
+        store: Store,
+        fetcher: Arc<dyn FeedFetcher>,
+        directory: Arc<dyn PodcastDirectory>,
+        telemetry: Arc<Telemetry>,
+        clock: Clock,
+    ) -> Self {
+        Self {
+            config,
+            store: Arc::new(Mutex::new(store)),
+            fetcher,
+            directory,
+            telemetry,
+            clock,
+        }
+    }
+
+    pub fn telemetry(&self) -> Arc<Telemetry> {
+        Arc::clone(&self.telemetry)
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
+    fn now(&self) -> i64 {
+        (self.clock)()
+    }
+
+    fn lock_store(&self) -> Result<std::sync::MutexGuard<'_, Store>> {
+        self.store
+            .lock()
+            .map_err(|_| SyndicrateError::Store("store mutex poisoned".into()))
+    }
+
+    fn validate_url_with_telemetry(&self, raw: &str) -> Result<String> {
+        match validate_feed_url(raw, self.config.enforce_ssrf_guard) {
+            Ok(url) => Ok(url.to_string()),
+            Err(err @ SyndicrateError::UnsafeUrl(_)) => {
+                self.telemetry.record_ssrf_block();
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Create a new RSS/Atom/JSON/Podcast feed subscription.
+    /// When `fetch_now` is true (default), immediately fetches and caches the feed.
+    pub async fn create_feed(
+        &self,
+        url: String,
+        title: Option<String>,
+        tags: Vec<String>,
+        freshness_ttl_secs: Option<u64>,
+        fetch_now: bool,
+    ) -> Result<FeedRecord> {
+        let validated_url = self.validate_url_with_telemetry(&url)?;
+        let now = self.now();
+
+        let fallback_title = title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| validated_url.clone());
+
+        let created = {
+            let store = self.lock_store()?;
+            store.create_feed(
+                CreateFeedInput {
+                    url: validated_url.clone(),
+                    title: fallback_title,
+                    description: None,
+                    site_url: None,
+                    feed_type: "rss".to_string(),
+                    tags,
+                    freshness_ttl_secs,
+                },
+                now,
+            )?
+        };
+
+        info!(
+            feed_id = created.id,
+            url_ref = %redact_url(&validated_url),
+            "feed subscribed"
+        );
+
+        if fetch_now {
+            match self.refresh_feed_internal(&created).await {
+                Ok(_) => {
+                    let store = self.lock_store()?;
+                    return store
+                        .get_feed(created.id)?
+                        .ok_or_else(|| SyndicrateError::NotFound(format!("feed {}", created.id)));
+                }
+                Err(err) => {
+                    // Roll back subscription if initial validation fetch fails with SSRF or parse error.
+                    let _ = self.lock_store().map(|s| s.delete_feed(created.id));
+                    return Err(err);
+                }
+            }
+        }
+
+        Ok(created)
+    }
+
+    pub fn list_feeds(
+        &self,
+        tag: Option<&str>,
+        feed_type: Option<&str>,
+    ) -> Result<Vec<FeedRecord>> {
+        let store = self.lock_store()?;
+        store.list_feeds(tag, feed_type)
+    }
+
+    pub fn get_feed(&self, feed_id: i64) -> Result<FeedRecord> {
+        let store = self.lock_store()?;
+        store
+            .get_feed(feed_id)?
+            .ok_or_else(|| SyndicrateError::NotFound(format!("feed {feed_id}")))
+    }
+
+    pub fn update_feed(&self, feed_id: i64, mut patch: UpdateFeedPatch) -> Result<FeedRecord> {
+        patch.url = match patch.url {
+            Some(u) => Some(self.validate_url_with_telemetry(&u)?),
+            None => None,
+        };
+        patch.title = patch
+            .title
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        patch.feed_type = patch
+            .feed_type
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty());
+        let now = self.now();
+        let store = self.lock_store()?;
+        store.update_feed(feed_id, patch, now)
+    }
+
+    pub fn delete_feed(&self, feed_id: i64) -> Result<bool> {
+        let store = self.lock_store()?;
+        let deleted = store.delete_feed(feed_id)?;
+        if deleted {
+            info!(feed_id, "feed deleted");
+        }
+        Ok(deleted)
+    }
+
+    /// Read paginated items for a feed, preferring cache within freshness TTL and using ETag/304 on refresh.
+    pub async fn read_feed(
+        &self,
+        feed_id: i64,
+        limit: usize,
+        offset: usize,
+        since: Option<i64>,
+        force_refresh: bool,
+    ) -> Result<ReadFeedResponse> {
+        self.evict_expired_internal()?;
+
+        let feed = self.get_feed(feed_id)?;
+        let now = self.now();
+        let ttl = feed
+            .freshness_ttl_secs
+            .unwrap_or(self.config.freshness_ttl_secs) as i64;
+        let is_fresh = feed
+            .last_fetched_at
+            .is_some_and(|ts| now.saturating_sub(ts) < ttl);
+
+        let (from_cache, not_modified, stale_fallback) = if !force_refresh && is_fresh {
+            self.telemetry.record_cache_hit();
+            debug!(feed_id, "read_feed served from fresh cache");
+            (true, false, false)
+        } else {
+            self.telemetry.record_cache_miss();
+            match self.refresh_feed_internal(&feed).await {
+                Ok(RefreshOutcome::NotModified) => (true, true, false),
+                Ok(RefreshOutcome::Updated) => (false, false, false),
+                Err(err) => {
+                    // If we already have cached items, serve stale cache gracefully on transient network failure.
+                    let has_cached = {
+                        let store = self.lock_store()?;
+                        !store.list_items(feed_id, 1, 0, None)?.is_empty()
+                    };
+                    if has_cached {
+                        warn!(
+                            feed_id,
+                            error = %err,
+                            "feed refresh failed; serving stale cached items"
+                        );
+                        (true, false, true)
+                    } else {
+                        return Err(err);
+                    }
+                }
+            }
+        };
+
+        let (updated_feed, items) = {
+            let store = self.lock_store()?;
+            let f = store
+                .get_feed(feed_id)?
+                .ok_or_else(|| SyndicrateError::NotFound(format!("feed {feed_id}")))?;
+            let items = store.list_items(feed_id, limit, offset, since)?;
+            (f, items)
+        };
+
+        Ok(ReadFeedResponse {
+            feed: updated_feed,
+            from_cache,
+            not_modified,
+            stale_fallback,
+            items,
+        })
+    }
+
+    /// Generate a digest of recent items across all feeds or a specific tag.
+    pub async fn get_digest(
+        &self,
+        tag: Option<&str>,
+        since: Option<i64>,
+        limit: usize,
+        offset: usize,
+        refresh_stale: bool,
+    ) -> Result<DigestResponse> {
+        self.evict_expired_internal()?;
+
+        let feeds = self.list_feeds(tag, None)?;
+        let now = self.now();
+        let mut feeds_refreshed = 0usize;
+        let mut cache_hits = 0usize;
+        let mut refresh_errors = 0usize;
+
+        if refresh_stale {
+            for feed in &feeds {
+                let ttl = feed
+                    .freshness_ttl_secs
+                    .unwrap_or(self.config.freshness_ttl_secs) as i64;
+                let is_fresh = feed
+                    .last_fetched_at
+                    .is_some_and(|ts| now.saturating_sub(ts) < ttl);
+                if is_fresh {
+                    self.telemetry.record_cache_hit();
+                    cache_hits += 1;
+                } else {
+                    self.telemetry.record_cache_miss();
+                    match self.refresh_feed_internal(feed).await {
+                        Ok(_) => feeds_refreshed += 1,
+                        Err(err) => {
+                            refresh_errors += 1;
+                            warn!(
+                                feed_id = feed.id,
+                                error = %err,
+                                "digest refresh failed for feed; continuing with cached items"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        let items = {
+            let store = self.lock_store()?;
+            store.list_digest(tag, since, limit, offset)?
+        };
+
+        Ok(DigestResponse {
+            feeds_checked: feeds.len(),
+            feeds_refreshed,
+            cache_hits,
+            refresh_errors,
+            items,
+        })
+    }
+
+    /// Full-text search across cached articles and podcast episodes.
+    pub fn search_items(
+        &self,
+        query: &str,
+        feed_id: Option<i64>,
+        tag: Option<&str>,
+        since: Option<i64>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<DigestItem>> {
+        self.evict_expired_internal()?;
+        let store = self.lock_store()?;
+        store.search_items(query, feed_id, tag, since, limit, offset)
+    }
+
+    /// Search for podcasts using PodcastIndex (default) with automatic fallback to Apple iTunes Search API.
+    pub async fn search_podcasts(
+        &self,
+        query: &str,
+        max_results: usize,
+        force_refresh: bool,
+    ) -> Result<PodcastSearchToolResponse> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Err(SyndicrateError::InvalidInput(
+                "search query must not be empty".into(),
+            ));
+        }
+
+        self.evict_expired_internal()?;
+
+        let max_results = max_results.clamp(1, 50);
+        let cache_key = hash_identifier(&format!(
+            "podcast-search:{}:{}",
+            trimmed.to_ascii_lowercase(),
+            max_results
+        ));
+        let now = self.now();
+        let min_cached_at = now.saturating_sub(self.config.freshness_ttl_secs as i64);
+
+        if !force_refresh {
+            let cached = {
+                let store = self.lock_store()?;
+                store.get_search_cache(&cache_key, min_cached_at)?
+            };
+            if let Some((_provider, payload, _ts)) = cached {
+                if let Ok(resp) = serde_json::from_str::<PodcastSearchResponse>(&payload) {
+                    self.telemetry.record_cache_hit();
+                    return Ok(PodcastSearchToolResponse {
+                        provider: resp.provider,
+                        fallback_used: resp.fallback_used,
+                        from_cache: true,
+                        results: resp.results,
+                    });
+                }
+            }
+        }
+
+        self.telemetry.record_cache_miss();
+        let resp = self.directory.search(trimmed, max_results).await?;
+        if let Ok(serialized) = serde_json::to_string(&resp) {
+            let store = self.lock_store()?;
+            store.put_search_cache(&cache_key, &resp.provider, &serialized, now)?;
+        }
+
+        Ok(PodcastSearchToolResponse {
+            provider: resp.provider,
+            fallback_used: resp.fallback_used,
+            from_cache: false,
+            results: resp.results,
+        })
+    }
+
+    /// Evict expired cache entries (retention window) or purge the entire cache.
+    pub fn purge_cache(&self, all: bool) -> Result<PurgeSummary> {
+        let summary = if all {
+            let store = self.lock_store()?;
+            store.purge_all_cache()?
+        } else {
+            self.evict_expired_internal()?
+        };
+        if all {
+            self.telemetry.record_evictions(
+                (summary.items_deleted + summary.search_entries_deleted) as u64,
+            );
+        }
+        Ok(summary)
+    }
+
+    /// Run scheduled retention eviction without clearing active feed subscriptions.
+    pub fn evict_expired_internal(&self) -> Result<PurgeSummary> {
+        let cutoff = self.now().saturating_sub(self.config.retention_secs());
+        let store = self.lock_store()?;
+        let summary = store.purge_expired(cutoff)?;
+        let total = (summary.items_deleted + summary.search_entries_deleted) as u64;
+        if total > 0 {
+            self.telemetry.record_evictions(total);
+            info!(
+                items_deleted = summary.items_deleted,
+                search_entries_deleted = summary.search_entries_deleted,
+                "evicted expired cache entries"
+            );
+        }
+        Ok(summary)
+    }
+
+    pub fn stats(&self) -> Result<TelemetrySnapshot> {
+        let counts = {
+            let store = self.lock_store()?;
+            store.counts()?
+        };
+        Ok(self.telemetry.snapshot(Some(counts)))
+    }
+
+    async fn refresh_feed_internal(&self, feed: &FeedRecord) -> Result<RefreshOutcome> {
+        self.telemetry.record_network_fetch();
+        self.telemetry.record_provider_call("direct");
+
+        let outcome = match self
+            .fetcher
+            .fetch(
+                &feed.url,
+                feed.etag.as_deref(),
+                feed.last_modified.as_deref(),
+            )
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(err @ SyndicrateError::UnsafeUrl(_)) => {
+                self.telemetry.record_ssrf_block();
+                return Err(err);
+            }
+            Err(err) => {
+                self.telemetry.record_network_error();
+                return Err(err);
+            }
+        };
+
+        let now = self.now();
+        match outcome {
+            FeedFetchOutcome::NotModified {
+                etag,
+                last_modified,
+            } => {
+                self.telemetry.record_conditional_304();
+                let store = self.lock_store()?;
+                store.record_fetch_metadata(
+                    feed.id,
+                    now,
+                    FetchMetadataUpdate {
+                        etag: etag.as_deref(),
+                        last_modified: last_modified.as_deref(),
+                        ..Default::default()
+                    },
+                )?;
+                debug!(feed_id = feed.id, "feed unchanged (HTTP 304)");
+                Ok(RefreshOutcome::NotModified)
+            }
+            FeedFetchOutcome::Fetched {
+                body,
+                etag,
+                last_modified,
+                final_url,
+            } => {
+                let parsed = parse_feed(&body)?;
+                let store = self.lock_store()?;
+                // Only overwrite user-supplied title if the stored title is still the raw URL placeholder.
+                let new_title = if feed.title == feed.url {
+                    parsed.title.as_deref()
+                } else {
+                    None
+                };
+                let updated_url = if final_url != feed.url {
+                    Some(final_url.as_str())
+                } else {
+                    None
+                };
+                store.record_fetch_metadata(
+                    feed.id,
+                    now,
+                    FetchMetadataUpdate {
+                        etag: etag.as_deref(),
+                        last_modified: last_modified.as_deref(),
+                        title: new_title,
+                        description: parsed.description.as_deref(),
+                        site_url: parsed.site_url.as_deref(),
+                        feed_type: Some(&parsed.feed_type),
+                        final_url: updated_url,
+                    },
+                )?;
+                let upserted = store.upsert_items(feed.id, &parsed.items, now)?;
+                debug!(feed_id = feed.id, items = upserted, "feed refreshed");
+                Ok(RefreshOutcome::Updated)
+            }
+        }
+    }
+}
+
+enum RefreshOutcome {
+    NotModified,
+    Updated,
+}

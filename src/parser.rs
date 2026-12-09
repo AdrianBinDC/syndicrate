@@ -1,0 +1,341 @@
+use feed_rs::model::FeedType;
+
+use crate::error::{Result, SyndicrateError};
+use crate::security::hash_identifier;
+use crate::store::NewItem;
+
+const MAX_SUMMARY_CHARS: usize = 1_000;
+const MAX_CONTENT_CHARS: usize = 4_000;
+
+#[derive(Debug, Clone)]
+pub struct ParsedFeed {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub site_url: Option<String>,
+    pub feed_type: String,
+    pub items: Vec<NewItem>,
+}
+
+/// Parse RSS (0.9x/1.0/2.0), Atom, or JSON Feed bytes into normalized feed metadata and items.
+pub fn parse_feed(bytes: &[u8]) -> Result<ParsedFeed> {
+    let feed = feed_rs::parser::parse(bytes)
+        .map_err(|e| SyndicrateError::Parse(format!("failed to parse feed: {e}")))?;
+
+    let title = feed
+        .title
+        .map(|t| clean_text(&t.content, 300))
+        .filter(|s| !s.is_empty());
+    let description = feed
+        .description
+        .map(|d| clean_text(&d.content, MAX_SUMMARY_CHARS))
+        .filter(|s| !s.is_empty());
+    let site_url = feed
+        .links
+        .iter()
+        .find(|l| l.rel.as_deref().unwrap_or("alternate") == "alternate")
+        .or_else(|| feed.links.first())
+        .map(|l| l.href.clone())
+        .filter(|s| !s.is_empty());
+
+    let mut has_audio = false;
+    let mut items = Vec::with_capacity(feed.entries.len());
+
+    for entry in feed.entries {
+        let entry_title = entry
+            .title
+            .map(|t| clean_text(&t.content, 500))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "(untitled)".to_string());
+
+        let link = entry
+            .links
+            .iter()
+            .find(|l| l.rel.as_deref().unwrap_or("alternate") == "alternate")
+            .or_else(|| entry.links.first())
+            .map(|l| l.href.clone())
+            .filter(|s| !s.is_empty());
+
+        let author = entry
+            .authors
+            .first()
+            .map(|p| clean_text(&p.name, 200))
+            .filter(|s| !s.is_empty());
+
+        let summary = entry
+            .summary
+            .map(|s| clean_text(&s.content, MAX_SUMMARY_CHARS))
+            .filter(|s| !s.is_empty());
+
+        let content_text = entry
+            .content
+            .and_then(|c| c.body)
+            .map(|b| clean_text(&b, MAX_CONTENT_CHARS))
+            .filter(|s| !s.is_empty());
+
+        let published_at = entry
+            .published
+            .or(entry.updated)
+            .map(|dt| dt.timestamp());
+
+        let (audio_url, audio_mime, duration_secs) = extract_audio(&entry.media);
+        if audio_url.is_some() {
+            has_audio = true;
+        }
+
+        let guid = if !entry.id.trim().is_empty() {
+            entry.id.trim().to_string()
+        } else if let Some(ref href) = link {
+            href.clone()
+        } else {
+            format!(
+                "gen:{}",
+                hash_identifier(&format!(
+                    "{}:{}",
+                    entry_title,
+                    published_at.unwrap_or_default()
+                ))
+            )
+        };
+
+        items.push(NewItem {
+            guid,
+            title: entry_title,
+            link,
+            author,
+            summary,
+            content_text,
+            published_at,
+            audio_url,
+            audio_mime,
+            duration_secs,
+        });
+    }
+
+    let feed_type = if has_audio {
+        "podcast".to_string()
+    } else {
+        match feed.feed_type {
+            FeedType::Atom => "atom".to_string(),
+            FeedType::JSON => "json".to_string(),
+            FeedType::RSS0 | FeedType::RSS1 | FeedType::RSS2 => "rss".to_string(),
+        }
+    };
+
+    Ok(ParsedFeed {
+        title,
+        description,
+        site_url,
+        feed_type,
+        items,
+    })
+}
+
+fn extract_audio(media: &[feed_rs::model::MediaObject]) -> (Option<String>, Option<String>, Option<u64>) {
+    for obj in media {
+        let obj_duration = obj.duration.map(|d| d.as_secs());
+        for content in &obj.content {
+            let is_audio = content
+                .content_type
+                .as_ref()
+                .is_some_and(|ct| ct.ty().as_str().eq_ignore_ascii_case("audio"))
+                || content.url.as_ref().is_some_and(|u| {
+                    let s = u.as_str().to_ascii_lowercase();
+                    s.contains(".mp3")
+                        || s.contains(".m4a")
+                        || s.contains(".ogg")
+                        || s.contains(".opus")
+                        || s.contains(".aac")
+                });
+            if is_audio {
+                if let Some(url) = &content.url {
+                    let mime = content.content_type.as_ref().map(|ct| ct.to_string());
+                    let dur = content.duration.map(|d| d.as_secs()).or(obj_duration);
+                    return (Some(url.to_string()), mime, dur);
+                }
+            }
+        }
+    }
+    (None, None, None)
+}
+
+/// Strip HTML markup, decode common entities, normalize whitespace, and truncate cleanly.
+pub fn clean_text(raw: &str, max_chars: usize) -> String {
+    let stripped = strip_html_tags(raw);
+    let decoded = decode_basic_entities(&stripped);
+
+    let mut collapsed = String::with_capacity(decoded.len().min(max_chars + 16));
+    let mut prev_space = true;
+    for ch in decoded.chars() {
+        if ch.is_whitespace() {
+            if !prev_space {
+                collapsed.push(' ');
+                prev_space = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_space = false;
+        }
+    }
+    let trimmed = collapsed.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let mut out: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn strip_html_tags(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_tag = false;
+    let mut skip_block: Option<&'static str> = None;
+    let bytes = input.as_bytes();
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let rest = &input[i..];
+        if let Some(end_tag) = skip_block {
+            if rest.len() >= end_tag.len()
+                && rest[..end_tag.len()].eq_ignore_ascii_case(end_tag)
+            {
+                i += end_tag.len();
+                skip_block = None;
+                continue;
+            }
+            if let Some(ch) = rest.chars().next() {
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+
+        if rest.starts_with("<script") && !in_tag {
+            skip_block = Some("</script>");
+            i += 7;
+            continue;
+        }
+        if rest.starts_with("<style") && !in_tag {
+            skip_block = Some("</style>");
+            i += 6;
+            continue;
+        }
+
+        let ch = rest.chars().next().unwrap();
+        match ch {
+            '<' => {
+                in_tag = true;
+                out.push(' ');
+            }
+            '>' if in_tag => {
+                in_tag = false;
+            }
+            _ if !in_tag => out.push(ch),
+            _ => {}
+        }
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn decode_basic_entities(input: &str) -> String {
+    input
+        .replace("&nbsp;", " ")
+        .replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&#x27;", "'")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE_RSS_PODCAST: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+    <rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+      <channel>
+        <title>Rustacean Station</title>
+        <link>https://rustacean-station.org</link>
+        <description><![CDATA[<p>A community <b>podcast</b> &amp; show.</p>]]></description>
+        <item>
+          <guid>ep-100</guid>
+          <title>Episode 100: Async &amp; Beyond</title>
+          <link>https://rustacean-station.org/episode/100</link>
+          <author>Ferris</author>
+          <pubDate>Tue, 08 Dec 2026 12:00:00 GMT</pubDate>
+          <description><![CDATA[<script>alert(1)</script><p>Great <em>episode</em> about Rust.</p>]]></description>
+          <enclosure url="https://cdn.example.com/ep100.mp3" length="123456" type="audio/mpeg" />
+          <itunes:duration>1845</itunes:duration>
+        </item>
+      </channel>
+    </rss>"#;
+
+    const SAMPLE_ATOM: &str = r#"<?xml version="1.0" encoding="utf-8"?>
+    <feed xmlns="http://www.w3.org/2005/Atom">
+      <title>Inside Rust</title>
+      <link href="https://blog.rust-lang.org/"/>
+      <entry>
+        <id>urn:uuid:1234</id>
+        <title>Release 1.100</title>
+        <link href="https://blog.rust-lang.org/1.100"/>
+        <updated>2026-12-01T10:00:00Z</updated>
+        <summary>Release notes &amp; &lt;b&gt;changelog&lt;/b&gt;</summary>
+      </entry>
+    </feed>"#;
+
+    const SAMPLE_JSON_FEED: &str = r#"{
+      "version": "https://jsonfeed.org/version/1.1",
+      "title": "JSON News",
+      "home_page_url": "https://json.example.com/",
+      "items": [
+        {
+          "id": "j-1",
+          "url": "https://json.example.com/1",
+          "title": "Hello JSON Feed",
+          "content_text": "Plain text body",
+          "date_published": "2026-12-05T08:30:00Z"
+        }
+      ]
+    }"#;
+
+    #[test]
+    fn parses_rss_podcast_with_enclosure_and_strips_html() {
+        let parsed = parse_feed(SAMPLE_RSS_PODCAST.as_bytes()).unwrap();
+        assert_eq!(parsed.title.as_deref(), Some("Rustacean Station"));
+        assert_eq!(parsed.feed_type, "podcast");
+        assert_eq!(parsed.description.as_deref(), Some("A community podcast & show."));
+        assert_eq!(parsed.items.len(), 1);
+        let item = &parsed.items[0];
+        assert_eq!(item.guid, "ep-100");
+        assert_eq!(item.title, "Episode 100: Async & Beyond");
+        assert_eq!(item.summary.as_deref(), Some("Great episode about Rust."));
+        assert_eq!(item.audio_url.as_deref(), Some("https://cdn.example.com/ep100.mp3"));
+        assert_eq!(item.audio_mime.as_deref(), Some("audio/mpeg"));
+        assert_eq!(item.duration_secs, Some(1845));
+    }
+
+    #[test]
+    fn parses_atom_and_json_feeds() {
+        let atom = parse_feed(SAMPLE_ATOM.as_bytes()).unwrap();
+        assert_eq!(atom.feed_type, "atom");
+        assert_eq!(atom.items.len(), 1);
+        assert_eq!(atom.items[0].summary.as_deref(), Some("Release notes & changelog"));
+
+        let jf = parse_feed(SAMPLE_JSON_FEED.as_bytes()).unwrap();
+        assert_eq!(jf.feed_type, "json");
+        assert_eq!(jf.items.len(), 1);
+        assert_eq!(jf.items[0].guid, "j-1");
+    }
+
+    #[test]
+    fn rejects_malformed_feed() {
+        assert!(matches!(
+            parse_feed(b"not a valid feed at all"),
+            Err(SyndicrateError::Parse(_))
+        ));
+    }
+}

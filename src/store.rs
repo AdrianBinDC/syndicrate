@@ -1,0 +1,960 @@
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{Result, SyndicrateError};
+
+const SCHEMA: &str = r#"
+PRAGMA foreign_keys = ON;
+PRAGMA recursive_triggers = ON;
+
+CREATE TABLE IF NOT EXISTS feeds (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    url                 TEXT NOT NULL UNIQUE,
+    title               TEXT NOT NULL,
+    description         TEXT,
+    site_url            TEXT,
+    feed_type           TEXT NOT NULL DEFAULT 'rss',
+    etag                TEXT,
+    last_modified       TEXT,
+    last_fetched_at     INTEGER,
+    freshness_ttl_secs  INTEGER,
+    created_at          INTEGER NOT NULL,
+    updated_at          INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS feed_tags (
+    feed_id INTEGER NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
+    tag     TEXT NOT NULL,
+    PRIMARY KEY (feed_id, tag)
+);
+
+CREATE INDEX IF NOT EXISTS idx_feed_tags_tag ON feed_tags(tag);
+
+CREATE TABLE IF NOT EXISTS items (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    feed_id       INTEGER NOT NULL REFERENCES feeds(id) ON DELETE CASCADE,
+    guid          TEXT NOT NULL,
+    title         TEXT NOT NULL,
+    link          TEXT,
+    author        TEXT,
+    summary       TEXT,
+    content_text  TEXT,
+    published_at  INTEGER,
+    audio_url     TEXT,
+    audio_mime    TEXT,
+    duration_secs INTEGER,
+    cached_at     INTEGER NOT NULL,
+    UNIQUE(feed_id, guid)
+);
+
+CREATE INDEX IF NOT EXISTS idx_items_feed_pub ON items(feed_id, published_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_items_pub ON items(published_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_items_cached_at ON items(cached_at);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
+    title,
+    summary,
+    content_text,
+    author,
+    content='items',
+    content_rowid='id'
+);
+
+CREATE TRIGGER IF NOT EXISTS items_ai AFTER INSERT ON items BEGIN
+    INSERT INTO items_fts(rowid, title, summary, content_text, author)
+    VALUES (new.id, new.title, COALESCE(new.summary, ''), COALESCE(new.content_text, ''), COALESCE(new.author, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS items_ad AFTER DELETE ON items BEGIN
+    INSERT INTO items_fts(items_fts, rowid, title, summary, content_text, author)
+    VALUES ('delete', old.id, old.title, COALESCE(old.summary, ''), COALESCE(old.content_text, ''), COALESCE(old.author, ''));
+END;
+
+CREATE TRIGGER IF NOT EXISTS items_au AFTER UPDATE ON items BEGIN
+    INSERT INTO items_fts(items_fts, rowid, title, summary, content_text, author)
+    VALUES ('delete', old.id, old.title, COALESCE(old.summary, ''), COALESCE(old.content_text, ''), COALESCE(old.author, ''));
+    INSERT INTO items_fts(rowid, title, summary, content_text, author)
+    VALUES (new.id, new.title, COALESCE(new.summary, ''), COALESCE(new.content_text, ''), COALESCE(new.author, ''));
+END;
+
+CREATE TABLE IF NOT EXISTS search_cache (
+    cache_key TEXT PRIMARY KEY,
+    provider  TEXT NOT NULL,
+    payload   TEXT NOT NULL,
+    cached_at INTEGER NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_search_cache_cached_at ON search_cache(cached_at);
+"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FeedRecord {
+    pub id: i64,
+    pub url: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site_url: Option<String>,
+    pub feed_type: String,
+    pub tags: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub etag: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_modified: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_fetched_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub freshness_ttl_secs: Option<u64>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct CreateFeedInput {
+    pub url: String,
+    pub title: String,
+    pub description: Option<String>,
+    pub site_url: Option<String>,
+    pub feed_type: String,
+    pub tags: Vec<String>,
+    pub freshness_ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UpdateFeedPatch {
+    pub url: Option<String>,
+    pub title: Option<String>,
+    pub description: Option<Option<String>>,
+    pub feed_type: Option<String>,
+    pub tags: Option<Vec<String>>,
+    pub freshness_ttl_secs: Option<Option<u64>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ItemRecord {
+    pub id: i64,
+    pub feed_id: i64,
+    pub guid: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_mime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<u64>,
+    pub cached_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewItem {
+    pub guid: String,
+    pub title: String,
+    pub link: Option<String>,
+    pub author: Option<String>,
+    pub summary: Option<String>,
+    pub content_text: Option<String>,
+    pub published_at: Option<i64>,
+    pub audio_url: Option<String>,
+    pub audio_mime: Option<String>,
+    pub duration_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DigestItem {
+    pub feed_id: i64,
+    pub feed_title: String,
+    pub feed_tags: Vec<String>,
+    pub item: ItemRecord,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PurgeSummary {
+    pub items_deleted: usize,
+    pub search_entries_deleted: usize,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoreCounts {
+    pub feeds: u64,
+    pub cached_items: u64,
+    pub cached_searches: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FetchMetadataUpdate<'a> {
+    pub etag: Option<&'a str>,
+    pub last_modified: Option<&'a str>,
+    pub title: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub site_url: Option<&'a str>,
+    pub feed_type: Option<&'a str>,
+    pub final_url: Option<&'a str>,
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| SyndicrateError::Store(format!("create db dir: {e}")))?;
+            }
+        }
+        let conn = Connection::open(path)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "busy_timeout", 5000i64)?;
+        Self::init(conn)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        Self::init(conn)
+    }
+
+    fn init(conn: Connection) -> Result<Self> {
+        conn.execute_batch(SCHEMA)?;
+        Ok(Self { conn })
+    }
+
+    pub fn create_feed(&self, input: CreateFeedInput, now: i64) -> Result<FeedRecord> {
+        let normalized_tags = normalize_tags(&input.tags);
+        let ttl: Option<i64> = input.freshness_ttl_secs.map(|v| v as i64);
+
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO feeds (url, title, description, site_url, feed_type, freshness_ttl_secs, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+            params![
+                input.url,
+                input.title,
+                input.description,
+                input.site_url,
+                input.feed_type,
+                ttl,
+                now
+            ],
+        )?;
+        let feed_id = tx.last_insert_rowid();
+        for tag in &normalized_tags {
+            tx.execute(
+                "INSERT OR IGNORE INTO feed_tags (feed_id, tag) VALUES (?1, ?2)",
+                params![feed_id, tag],
+            )?;
+        }
+        tx.commit()?;
+
+        self.get_feed(feed_id)?
+            .ok_or_else(|| SyndicrateError::Store("inserted feed missing".into()))
+    }
+
+    pub fn get_feed(&self, id: i64) -> Result<Option<FeedRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, url, title, description, site_url, feed_type, etag, last_modified,
+                    last_fetched_at, freshness_ttl_secs, created_at, updated_at
+             FROM feeds WHERE id = ?1",
+        )?;
+        let row = stmt
+            .query_row(params![id], |r| {
+                Ok(FeedRecord {
+                    id: r.get(0)?,
+                    url: r.get(1)?,
+                    title: r.get(2)?,
+                    description: r.get(3)?,
+                    site_url: r.get(4)?,
+                    feed_type: r.get(5)?,
+                    tags: Vec::new(),
+                    etag: r.get(6)?,
+                    last_modified: r.get(7)?,
+                    last_fetched_at: r.get(8)?,
+                    freshness_ttl_secs: r.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+                    created_at: r.get(10)?,
+                    updated_at: r.get(11)?,
+                })
+            })
+            .optional()?;
+
+        match row {
+            Some(mut feed) => {
+                feed.tags = self.get_tags(feed.id)?;
+                Ok(Some(feed))
+            }
+            None => Ok(None),
+        }
+    }
+
+    pub fn get_feed_by_url(&self, url: &str) -> Result<Option<FeedRecord>> {
+        let id: Option<i64> = self
+            .conn
+            .query_row("SELECT id FROM feeds WHERE url = ?1", params![url], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        match id {
+            Some(id) => self.get_feed(id),
+            None => Ok(None),
+        }
+    }
+
+    pub fn list_feeds(
+        &self,
+        tag: Option<&str>,
+        feed_type: Option<&str>,
+    ) -> Result<Vec<FeedRecord>> {
+        let normalized_tag = tag.map(normalize_tag).filter(|t| !t.is_empty());
+        let normalized_type = feed_type
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty());
+
+        let ids: Vec<i64> = match (&normalized_tag, &normalized_type) {
+            (Some(t), Some(ft)) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT f.id FROM feeds f
+                     JOIN feed_tags ft ON ft.feed_id = f.id
+                     WHERE ft.tag = ?1 AND f.feed_type = ?2
+                     ORDER BY f.title COLLATE NOCASE ASC, f.id ASC",
+                )?;
+                let rows = stmt.query_map(params![t, ft], |r| r.get(0))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            }
+            (Some(t), None) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT f.id FROM feeds f
+                     JOIN feed_tags ft ON ft.feed_id = f.id
+                     WHERE ft.tag = ?1
+                     ORDER BY f.title COLLATE NOCASE ASC, f.id ASC",
+                )?;
+                let rows = stmt.query_map(params![t], |r| r.get(0))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            }
+            (None, Some(ft)) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id FROM feeds
+                     WHERE feed_type = ?1
+                     ORDER BY title COLLATE NOCASE ASC, id ASC",
+                )?;
+                let rows = stmt.query_map(params![ft], |r| r.get(0))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            }
+            (None, None) => {
+                let mut stmt = self
+                    .conn
+                    .prepare("SELECT id FROM feeds ORDER BY title COLLATE NOCASE ASC, id ASC")?;
+                let rows = stmt.query_map([], |r| r.get(0))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            }
+        };
+
+        let mut feeds = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(feed) = self.get_feed(id)? {
+                feeds.push(feed);
+            }
+        }
+        Ok(feeds)
+    }
+
+    pub fn update_feed(&self, id: i64, patch: UpdateFeedPatch, now: i64) -> Result<FeedRecord> {
+        let existing = self
+            .get_feed(id)?
+            .ok_or_else(|| SyndicrateError::NotFound(format!("feed {id}")))?;
+
+        let url_changed = patch.url.as_ref().is_some_and(|u| u != &existing.url);
+        let new_url = patch.url.unwrap_or(existing.url);
+        let new_title = patch.title.unwrap_or(existing.title);
+        let new_desc = match patch.description {
+            Some(v) => v,
+            None => existing.description,
+        };
+        let new_type = patch.feed_type.unwrap_or(existing.feed_type);
+        let new_ttl: Option<i64> = match patch.freshness_ttl_secs {
+            Some(v) => v.map(|n| n as i64),
+            None => existing.freshness_ttl_secs.map(|n| n as i64),
+        };
+
+        let tx = self.conn.unchecked_transaction()?;
+        if url_changed {
+            // Reset HTTP validators when the URL changes so the next read fetches fresh data.
+            tx.execute(
+                "UPDATE feeds
+                 SET url = ?1, title = ?2, description = ?3, feed_type = ?4,
+                     freshness_ttl_secs = ?5, etag = NULL, last_modified = NULL,
+                     last_fetched_at = NULL, updated_at = ?6
+                 WHERE id = ?7",
+                params![new_url, new_title, new_desc, new_type, new_ttl, now, id],
+            )?;
+        } else {
+            tx.execute(
+                "UPDATE feeds
+                 SET url = ?1, title = ?2, description = ?3, feed_type = ?4,
+                     freshness_ttl_secs = ?5, updated_at = ?6
+                 WHERE id = ?7",
+                params![new_url, new_title, new_desc, new_type, new_ttl, now, id],
+            )?;
+        }
+
+        if let Some(tags) = patch.tags {
+            tx.execute("DELETE FROM feed_tags WHERE feed_id = ?1", params![id])?;
+            for tag in normalize_tags(&tags) {
+                tx.execute(
+                    "INSERT OR IGNORE INTO feed_tags (feed_id, tag) VALUES (?1, ?2)",
+                    params![id, tag],
+                )?;
+            }
+        }
+        tx.commit()?;
+
+        self.get_feed(id)?
+            .ok_or_else(|| SyndicrateError::NotFound(format!("feed {id}")))
+    }
+
+    pub fn delete_feed(&self, id: i64) -> Result<bool> {
+        let tx = self.conn.unchecked_transaction()?;
+        // Delete items explicitly first so FTS5 delete triggers always run cleanly.
+        tx.execute("DELETE FROM items WHERE feed_id = ?1", params![id])?;
+        let deleted = tx.execute("DELETE FROM feeds WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(deleted > 0)
+    }
+
+    pub fn record_fetch_metadata(
+        &self,
+        feed_id: i64,
+        now: i64,
+        meta: FetchMetadataUpdate<'_>,
+    ) -> Result<()> {
+        let existing = self
+            .get_feed(feed_id)?
+            .ok_or_else(|| SyndicrateError::NotFound(format!("feed {feed_id}")))?;
+
+        let title = meta
+            .title
+            .filter(|t| !t.trim().is_empty())
+            .unwrap_or(&existing.title);
+        let description = meta.description.or(existing.description.as_deref());
+        let site_url = meta.site_url.or(existing.site_url.as_deref());
+        let feed_type = meta.feed_type.unwrap_or(&existing.feed_type);
+        let etag = meta.etag.or(existing.etag.as_deref());
+        let last_modified = meta.last_modified.or(existing.last_modified.as_deref());
+        let url = meta.final_url.unwrap_or(&existing.url);
+
+        self.conn.execute(
+            "UPDATE feeds
+             SET url = ?1, title = ?2, description = ?3, site_url = ?4, feed_type = ?5,
+                 etag = ?6, last_modified = ?7, last_fetched_at = ?8, updated_at = ?8
+             WHERE id = ?9",
+            params![
+                url,
+                title,
+                description,
+                site_url,
+                feed_type,
+                etag,
+                last_modified,
+                now,
+                feed_id
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_items(&self, feed_id: i64, items: &[NewItem], now: i64) -> Result<usize> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO items (
+                    feed_id, guid, title, link, author, summary, content_text,
+                    published_at, audio_url, audio_mime, duration_secs, cached_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                ON CONFLICT(feed_id, guid) DO UPDATE SET
+                    title = excluded.title,
+                    link = excluded.link,
+                    author = excluded.author,
+                    summary = excluded.summary,
+                    content_text = excluded.content_text,
+                    published_at = COALESCE(excluded.published_at, items.published_at),
+                    audio_url = excluded.audio_url,
+                    audio_mime = excluded.audio_mime,
+                    duration_secs = excluded.duration_secs,
+                    cached_at = excluded.cached_at",
+            )?;
+            for item in items {
+                stmt.execute(params![
+                    feed_id,
+                    item.guid,
+                    item.title,
+                    item.link,
+                    item.author,
+                    item.summary,
+                    item.content_text,
+                    item.published_at,
+                    item.audio_url,
+                    item.audio_mime,
+                    item.duration_secs.map(|d| d as i64),
+                    now
+                ])?;
+                count += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    pub fn list_items(
+        &self,
+        feed_id: i64,
+        limit: usize,
+        offset: usize,
+        since: Option<i64>,
+    ) -> Result<Vec<ItemRecord>> {
+        let limit = limit.min(200) as i64;
+        let offset = offset as i64;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT id, feed_id, guid, title, link, author, summary, content_text,
+                    published_at, audio_url, audio_mime, duration_secs, cached_at
+             FROM items
+             WHERE feed_id = ?1
+               AND (?2 IS NULL OR COALESCE(published_at, cached_at) >= ?2)
+             ORDER BY COALESCE(published_at, cached_at) DESC, id DESC
+             LIMIT ?3 OFFSET ?4",
+        )?;
+
+        let rows = stmt.query_map(params![feed_id, since, limit, offset], row_to_item)?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
+    pub fn list_digest(
+        &self,
+        tag: Option<&str>,
+        since: Option<i64>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<DigestItem>> {
+        let normalized_tag = tag.map(normalize_tag).filter(|t| !t.is_empty());
+        let limit = limit.min(200) as i64;
+        let offset = offset as i64;
+
+        let raw: Vec<(ItemRecord, String)> = if let Some(t) = normalized_tag {
+            let mut stmt = self.conn.prepare(
+                "SELECT i.id, i.feed_id, i.guid, i.title, i.link, i.author, i.summary,
+                        i.content_text, i.published_at, i.audio_url, i.audio_mime,
+                        i.duration_secs, i.cached_at, f.title
+                 FROM items i
+                 JOIN feeds f ON f.id = i.feed_id
+                 JOIN feed_tags ft ON ft.feed_id = f.id
+                 WHERE ft.tag = ?1
+                   AND (?2 IS NULL OR COALESCE(i.published_at, i.cached_at) >= ?2)
+                 ORDER BY COALESCE(i.published_at, i.cached_at) DESC, i.id DESC
+                 LIMIT ?3 OFFSET ?4",
+            )?;
+            let rows = stmt.query_map(params![t, since, limit, offset], |r| {
+                Ok((row_to_item(r)?, r.get::<_, String>(13)?))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT i.id, i.feed_id, i.guid, i.title, i.link, i.author, i.summary,
+                        i.content_text, i.published_at, i.audio_url, i.audio_mime,
+                        i.duration_secs, i.cached_at, f.title
+                 FROM items i
+                 JOIN feeds f ON f.id = i.feed_id
+                 WHERE (?1 IS NULL OR COALESCE(i.published_at, i.cached_at) >= ?1)
+                 ORDER BY COALESCE(i.published_at, i.cached_at) DESC, i.id DESC
+                 LIMIT ?2 OFFSET ?3",
+            )?;
+            let rows = stmt.query_map(params![since, limit, offset], |r| {
+                Ok((row_to_item(r)?, r.get::<_, String>(13)?))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+
+        let mut results = Vec::with_capacity(raw.len());
+        for (item, feed_title) in raw {
+            let feed_tags = self.get_tags(item.feed_id)?;
+            results.push(DigestItem {
+                feed_id: item.feed_id,
+                feed_title,
+                feed_tags,
+                item,
+            });
+        }
+        Ok(results)
+    }
+
+    pub fn search_items(
+        &self,
+        query: &str,
+        feed_id: Option<i64>,
+        tag: Option<&str>,
+        since: Option<i64>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<DigestItem>> {
+        let fts_query = sanitize_fts5_query(query)?;
+        let normalized_tag = tag.map(normalize_tag).filter(|t| !t.is_empty());
+        let limit = limit.min(200) as i64;
+        let offset = offset as i64;
+
+        let raw: Vec<(ItemRecord, String)> = if let Some(t) = normalized_tag {
+            let mut stmt = self.conn.prepare(
+                "SELECT i.id, i.feed_id, i.guid, i.title, i.link, i.author, i.summary,
+                        i.content_text, i.published_at, i.audio_url, i.audio_mime,
+                        i.duration_secs, i.cached_at, f.title
+                 FROM items_fts fts
+                 JOIN items i ON i.id = fts.rowid
+                 JOIN feeds f ON f.id = i.feed_id
+                 JOIN feed_tags ft ON ft.feed_id = f.id
+                 WHERE items_fts MATCH ?1
+                   AND ft.tag = ?2
+                   AND (?3 IS NULL OR i.feed_id = ?3)
+                   AND (?4 IS NULL OR COALESCE(i.published_at, i.cached_at) >= ?4)
+                 ORDER BY bm25(items_fts), COALESCE(i.published_at, i.cached_at) DESC
+                 LIMIT ?5 OFFSET ?6",
+            )?;
+            let rows = stmt.query_map(params![fts_query, t, feed_id, since, limit, offset], |r| {
+                Ok((row_to_item(r)?, r.get::<_, String>(13)?))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT i.id, i.feed_id, i.guid, i.title, i.link, i.author, i.summary,
+                        i.content_text, i.published_at, i.audio_url, i.audio_mime,
+                        i.duration_secs, i.cached_at, f.title
+                 FROM items_fts fts
+                 JOIN items i ON i.id = fts.rowid
+                 JOIN feeds f ON f.id = i.feed_id
+                 WHERE items_fts MATCH ?1
+                   AND (?2 IS NULL OR i.feed_id = ?2)
+                   AND (?3 IS NULL OR COALESCE(i.published_at, i.cached_at) >= ?3)
+                 ORDER BY bm25(items_fts), COALESCE(i.published_at, i.cached_at) DESC
+                 LIMIT ?4 OFFSET ?5",
+            )?;
+            let rows = stmt.query_map(params![fts_query, feed_id, since, limit, offset], |r| {
+                Ok((row_to_item(r)?, r.get::<_, String>(13)?))
+            })?;
+            rows.collect::<std::result::Result<Vec<_>, _>>()?
+        };
+
+        let mut results = Vec::with_capacity(raw.len());
+        for (item, feed_title) in raw {
+            let feed_tags = self.get_tags(item.feed_id)?;
+            results.push(DigestItem {
+                feed_id: item.feed_id,
+                feed_title,
+                feed_tags,
+                item,
+            });
+        }
+        Ok(results)
+    }
+
+    pub fn get_search_cache(
+        &self,
+        cache_key: &str,
+        min_cached_at: i64,
+    ) -> Result<Option<(String, String, i64)>> {
+        let row = self
+            .conn
+            .query_row(
+                "SELECT provider, payload, cached_at
+                 FROM search_cache
+                 WHERE cache_key = ?1 AND cached_at >= ?2",
+                params![cache_key, min_cached_at],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    pub fn put_search_cache(
+        &self,
+        cache_key: &str,
+        provider: &str,
+        payload: &str,
+        now: i64,
+    ) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO search_cache (cache_key, provider, payload, cached_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(cache_key) DO UPDATE SET
+                 provider = excluded.provider,
+                 payload = excluded.payload,
+                 cached_at = excluded.cached_at",
+            params![cache_key, provider, payload, now],
+        )?;
+        Ok(())
+    }
+
+    /// Evict items and search cache entries older than `cutoff_ts`.
+    pub fn purge_expired(&self, cutoff_ts: i64) -> Result<PurgeSummary> {
+        let tx = self.conn.unchecked_transaction()?;
+        let items_deleted = tx.execute(
+            "DELETE FROM items WHERE cached_at < ?1",
+            params![cutoff_ts],
+        )?;
+        let search_entries_deleted = tx.execute(
+            "DELETE FROM search_cache WHERE cached_at < ?1",
+            params![cutoff_ts],
+        )?;
+        // If a feed's last fetch is older than the retention cutoff, clear its fetch metadata
+        // so the next read forces a full refresh instead of relying on expired validators.
+        tx.execute(
+            "UPDATE feeds
+             SET last_fetched_at = NULL, etag = NULL, last_modified = NULL
+             WHERE last_fetched_at IS NOT NULL AND last_fetched_at < ?1",
+            params![cutoff_ts],
+        )?;
+        tx.commit()?;
+        Ok(PurgeSummary {
+            items_deleted,
+            search_entries_deleted,
+        })
+    }
+
+    /// Clear all cached items and search cache while preserving feed subscriptions.
+    pub fn purge_all_cache(&self) -> Result<PurgeSummary> {
+        let tx = self.conn.unchecked_transaction()?;
+        let items_deleted = tx.execute("DELETE FROM items", [])?;
+        let search_entries_deleted = tx.execute("DELETE FROM search_cache", [])?;
+        tx.execute(
+            "UPDATE feeds SET last_fetched_at = NULL, etag = NULL, last_modified = NULL",
+            [],
+        )?;
+        tx.commit()?;
+        Ok(PurgeSummary {
+            items_deleted,
+            search_entries_deleted,
+        })
+    }
+
+    pub fn counts(&self) -> Result<StoreCounts> {
+        let feeds: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM feeds", [], |r| r.get(0))?;
+        let cached_items: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM items", [], |r| r.get(0))?;
+        let cached_searches: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM search_cache", [], |r| r.get(0))?;
+        Ok(StoreCounts {
+            feeds: feeds as u64,
+            cached_items: cached_items as u64,
+            cached_searches: cached_searches as u64,
+        })
+    }
+
+    fn get_tags(&self, feed_id: i64) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT tag FROM feed_tags WHERE feed_id = ?1 ORDER BY tag ASC")?;
+        let rows = stmt.query_map(params![feed_id], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+}
+
+fn row_to_item(r: &rusqlite::Row<'_>) -> rusqlite::Result<ItemRecord> {
+    Ok(ItemRecord {
+        id: r.get(0)?,
+        feed_id: r.get(1)?,
+        guid: r.get(2)?,
+        title: r.get(3)?,
+        link: r.get(4)?,
+        author: r.get(5)?,
+        summary: r.get(6)?,
+        content_text: r.get(7)?,
+        published_at: r.get(8)?,
+        audio_url: r.get(9)?,
+        audio_mime: r.get(10)?,
+        duration_secs: r.get::<_, Option<i64>>(11)?.map(|v| v as u64),
+        cached_at: r.get(12)?,
+    })
+}
+
+pub fn normalize_tag(tag: &str) -> String {
+    tag.trim().to_ascii_lowercase()
+}
+
+pub fn normalize_tags(tags: &[String]) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for tag in tags {
+        let t = normalize_tag(tag);
+        if !t.is_empty() {
+            set.insert(t);
+        }
+    }
+    set.into_iter().collect()
+}
+
+/// Convert arbitrary user search text into a safe FTS5 MATCH expression by quoting tokens.
+fn sanitize_fts5_query(query: &str) -> Result<String> {
+    let tokens: Vec<String> = query
+        .split_whitespace()
+        .map(|tok| {
+            let cleaned: String = tok.chars().filter(|c| *c != '"' && *c != '\0').collect();
+            cleaned
+        })
+        .filter(|tok| !tok.is_empty())
+        .map(|tok| format!("\"{tok}\""))
+        .collect();
+
+    if tokens.is_empty() {
+        return Err(SyndicrateError::InvalidInput(
+            "search query must not be empty".into(),
+        ));
+    }
+    Ok(tokens.join(" "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_feed(url: &str, title: &str, tags: &[&str]) -> CreateFeedInput {
+        CreateFeedInput {
+            url: url.to_string(),
+            title: title.to_string(),
+            description: Some("Test description".to_string()),
+            site_url: Some("https://example.com".to_string()),
+            feed_type: "rss".to_string(),
+            tags: tags.iter().map(|s| s.to_string()).collect(),
+            freshness_ttl_secs: None,
+        }
+    }
+
+    #[test]
+    fn crud_feeds_and_tag_filtering() {
+        let store = Store::open_in_memory().unwrap();
+        let f1 = store
+            .create_feed(
+                sample_feed("https://a.example/rss", "Alpha", &["Tech", " rust ", "tech"]),
+                1000,
+            )
+            .unwrap();
+        assert_eq!(f1.tags, vec!["rust", "tech"]);
+
+        let f2 = store
+            .create_feed(
+                sample_feed("https://b.example/rss", "Beta", &["podcasts"]),
+                1001,
+            )
+            .unwrap();
+        assert_eq!(store.list_feeds(None, None).unwrap().len(), 2);
+        assert_eq!(store.list_feeds(Some("RUST"), None).unwrap().len(), 1);
+        assert_eq!(store.list_feeds(Some("podcasts"), None).unwrap()[0].id, f2.id);
+
+        // Duplicate URL rejected as Conflict
+        let dup = store.create_feed(sample_feed("https://a.example/rss", "Dup", &[]), 1002);
+        assert!(matches!(dup, Err(SyndicrateError::Conflict(_))));
+
+        // Update tags and title
+        let updated = store
+            .update_feed(
+                f1.id,
+                UpdateFeedPatch {
+                    title: Some("Alpha Updated".into()),
+                    tags: Some(vec!["news".into()]),
+                    freshness_ttl_secs: Some(Some(600)),
+                    ..Default::default()
+                },
+                1010,
+            )
+            .unwrap();
+        assert_eq!(updated.title, "Alpha Updated");
+        assert_eq!(updated.tags, vec!["news"]);
+        assert_eq!(updated.freshness_ttl_secs, Some(600));
+        assert!(store.list_feeds(Some("rust"), None).unwrap().is_empty());
+
+        assert!(store.delete_feed(f1.id).unwrap());
+        assert!(!store.delete_feed(f1.id).unwrap());
+        assert!(store.get_feed(f1.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn fts5_search_digest_and_retention_eviction() {
+        let store = Store::open_in_memory().unwrap();
+        let f1 = store
+            .create_feed(sample_feed("https://a.example/rss", "Rust Blog", &["tech"]), 100)
+            .unwrap();
+
+        let items = [
+            NewItem {
+                guid: "ep-1".into(),
+                title: "Async Rust in Production".into(),
+                link: Some("https://a.example/1".into()),
+                author: Some("Ferris".into()),
+                summary: Some("Deep dive into Tokio runtimes".into()),
+                content_text: Some("Zero-cost abstractions and futures".into()),
+                published_at: Some(1_000),
+                audio_url: None,
+                audio_mime: None,
+                duration_secs: None,
+            },
+            NewItem {
+                guid: "ep-2".into(),
+                title: "Old Post".into(),
+                link: Some("https://a.example/2".into()),
+                author: None,
+                summary: Some("Historical archive item".into()),
+                content_text: None,
+                published_at: Some(500),
+                audio_url: None,
+                audio_mime: None,
+                duration_secs: None,
+            },
+        ];
+
+        // Insert old item at t=500, newer item at t=2000
+        store.upsert_items(f1.id, &items[1..2], 500).unwrap();
+        store.upsert_items(f1.id, &items[0..1], 2_000).unwrap();
+        store
+            .put_search_cache("old-hash", "podcastindex", "[]", 500)
+            .unwrap();
+        store
+            .put_search_cache("new-hash", "apple", "[]", 2_000)
+            .unwrap();
+
+        // FTS5 search matches safely even with punctuation
+        let hits = store
+            .search_items("Tokio", None, Some("tech"), None, 10, 0)
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].item.guid, "ep-1");
+
+        let digest = store.list_digest(Some("tech"), Some(900), 10, 0).unwrap();
+        assert_eq!(digest.len(), 1);
+        assert_eq!(digest[0].item.guid, "ep-1");
+
+        // Evict anything older than t=1000
+        let purged = store.purge_expired(1_000).unwrap();
+        assert_eq!(purged.items_deleted, 1);
+        assert_eq!(purged.search_entries_deleted, 1);
+        assert_eq!(store.list_items(f1.id, 10, 0, None).unwrap().len(), 1);
+        assert!(store.search_items("Historical", None, None, None, 10, 0).unwrap().is_empty());
+        assert!(store.get_search_cache("old-hash", 0).unwrap().is_none());
+        assert!(store.get_search_cache("new-hash", 0).unwrap().is_some());
+
+        // Deleting feed also cleans FTS5 index
+        store.delete_feed(f1.id).unwrap();
+        assert!(store.search_items("Tokio", None, None, None, 10, 0).unwrap().is_empty());
+    }
+}
