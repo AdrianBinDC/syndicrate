@@ -20,7 +20,7 @@ use crate::store::UpdateFeedPatch;
 
 const SERVER_INSTRUCTIONS: &str = "\
 syndicrate is a privacy-preserving RSS, Atom, JSON Feed, and podcast MCP server.
-- Use `search_podcasts` to discover podcast feeds (PodcastIndex primary with automatic Apple fallback), then `create_feed` to subscribe.
+- Use `search_podcasts` to discover podcast feeds (PodcastIndex primary with automatic Apple fallback), `preview_feed` to inspect latest items/liveness without subscribing, and `create_feed` to subscribe.
 - Use `create_feed`, `list_feeds`, `get_feed`, `update_feed`, and `delete_feed` to manage subscriptions and tags.
 - Use `read_feed` to browse paginated items for a single feed (cache-first with ETag/304 conditional refresh).
 - Use `get_digest` for recent updates across all feeds or by tag, and `search_items` for full-text search over cached articles and episodes.
@@ -72,6 +72,20 @@ pub struct UpdateFeedArgs {
     pub tags: Option<Vec<String>>,
     /// Optional per-feed cache freshness TTL in seconds (set to 0 to clear override and use global default).
     pub freshness_ttl_secs: Option<u64>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct PreviewFeedArgs {
+    /// HTTP or HTTPS URL of the RSS, Atom, JSON Feed, or podcast feed to preview without subscribing.
+    pub url: String,
+    /// Maximum recent items/episodes to return (default: 10, max: 50).
+    #[serde(default = "default_preview_limit")]
+    pub limit: usize,
+    /// Only return items published on or after this ISO-8601/RFC3339 timestamp, Unix epoch seconds, or relative window like "24h" / "7d".
+    pub since: Option<String>,
+    /// Include full article/episode `content_text` on returned items (default: false, returning compact metadata and `summary`).
+    #[serde(default)]
+    pub include_content: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -153,6 +167,10 @@ pub struct PurgeCacheArgs {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_preview_limit() -> usize {
+    10
 }
 
 fn default_limit() -> usize {
@@ -348,6 +366,24 @@ impl SyndicrateServer {
                 return Err(SyndicrateError::NotFound(format!("feed {}", args.feed_id)));
             }
             Ok(json!({ "deleted": true, "feed_id": args.feed_id }))
+        })
+        .await
+    }
+
+    #[tool(
+        name = "preview_feed",
+        description = "Preview an RSS, Atom, JSON Feed, or podcast URL (metadata + latest items/episodes) without subscribing or writing to SQLite. Validates URL against SSRF rules, uses PodcastIndex when indexed (including Podcasting 2.0 metadata) with direct-HTTP fallback, and omits full content_text by default; set include_content=true to include it."
+    )]
+    async fn preview_feed(
+        &self,
+        Parameters(args): Parameters<PreviewFeedArgs>,
+    ) -> std::result::Result<CallToolResult, ErrorData> {
+        self.tracked("preview_feed", || async move {
+            let now = Utc::now().timestamp();
+            let since = parse_since(args.since.as_deref(), now)?;
+            self.service
+                .preview_feed(&args.url, args.limit, since, args.include_content)
+                .await
         })
         .await
     }
