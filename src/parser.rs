@@ -72,10 +72,7 @@ pub fn parse_feed(bytes: &[u8]) -> Result<ParsedFeed> {
             .map(|b| clean_text(&b, MAX_CONTENT_CHARS))
             .filter(|s| !s.is_empty());
 
-        let published_at = entry
-            .published
-            .or(entry.updated)
-            .map(|dt| dt.timestamp());
+        let published_at = entry.published.or(entry.updated).map(|dt| dt.timestamp());
 
         let (audio_url, audio_mime, duration_secs) = extract_audio(&entry.media);
         if audio_url.is_some() {
@@ -130,7 +127,9 @@ pub fn parse_feed(bytes: &[u8]) -> Result<ParsedFeed> {
     })
 }
 
-fn extract_audio(media: &[feed_rs::model::MediaObject]) -> (Option<String>, Option<String>, Option<u64>) {
+fn extract_audio(
+    media: &[feed_rs::model::MediaObject],
+) -> (Option<String>, Option<String>, Option<u64>) {
     for obj in media {
         let obj_duration = obj.duration.map(|d| d.as_secs());
         for content in &obj.content {
@@ -196,9 +195,7 @@ fn strip_html_tags(input: &str) -> String {
     while i < bytes.len() {
         let rest = &input[i..];
         if let Some(end_tag) = skip_block {
-            if rest.len() >= end_tag.len()
-                && rest[..end_tag.len()].eq_ignore_ascii_case(end_tag)
-            {
+            if rest.len() >= end_tag.len() && rest[..end_tag.len()].eq_ignore_ascii_case(end_tag) {
                 i += end_tag.len();
                 skip_block = None;
                 continue;
@@ -307,13 +304,19 @@ mod tests {
         let parsed = parse_feed(SAMPLE_RSS_PODCAST.as_bytes()).unwrap();
         assert_eq!(parsed.title.as_deref(), Some("Rustacean Station"));
         assert_eq!(parsed.feed_type, "podcast");
-        assert_eq!(parsed.description.as_deref(), Some("A community podcast & show."));
+        assert_eq!(
+            parsed.description.as_deref(),
+            Some("A community podcast & show.")
+        );
         assert_eq!(parsed.items.len(), 1);
         let item = &parsed.items[0];
         assert_eq!(item.guid, "ep-100");
         assert_eq!(item.title, "Episode 100: Async & Beyond");
         assert_eq!(item.summary.as_deref(), Some("Great episode about Rust."));
-        assert_eq!(item.audio_url.as_deref(), Some("https://cdn.example.com/ep100.mp3"));
+        assert_eq!(
+            item.audio_url.as_deref(),
+            Some("https://cdn.example.com/ep100.mp3")
+        );
         assert_eq!(item.audio_mime.as_deref(), Some("audio/mpeg"));
         assert_eq!(item.duration_secs, Some(1845));
     }
@@ -323,7 +326,10 @@ mod tests {
         let atom = parse_feed(SAMPLE_ATOM.as_bytes()).unwrap();
         assert_eq!(atom.feed_type, "atom");
         assert_eq!(atom.items.len(), 1);
-        assert_eq!(atom.items[0].summary.as_deref(), Some("Release notes & changelog"));
+        assert_eq!(
+            atom.items[0].summary.as_deref(),
+            Some("Release notes & changelog")
+        );
 
         let jf = parse_feed(SAMPLE_JSON_FEED.as_bytes()).unwrap();
         assert_eq!(jf.feed_type, "json");

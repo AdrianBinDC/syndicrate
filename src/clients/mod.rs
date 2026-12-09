@@ -115,11 +115,15 @@ impl PodcastDirectory for FallbackPodcastDirectory {
             self.telemetry.record_provider_fallback();
         }
 
-        let mut resp = self.fallback.search(query, max_results).await.map_err(|e| {
-            SyndicrateError::ProviderUnavailable(format!(
-                "podcast search failed on fallback provider: {e}"
-            ))
-        })?;
+        let mut resp = self
+            .fallback
+            .search(query, max_results)
+            .await
+            .map_err(|e| {
+                SyndicrateError::ProviderUnavailable(format!(
+                    "podcast search failed on fallback provider: {e}"
+                ))
+            })?;
         resp.fallback_used = true;
         self.telemetry.record_provider_call("apple");
         Ok(resp)

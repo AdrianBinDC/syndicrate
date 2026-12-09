@@ -121,7 +121,10 @@ impl Config {
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
-    env::var(name).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    env::var(name)
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 fn parse_env_u64(name: &str, default: u64) -> u64 {

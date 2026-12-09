@@ -28,7 +28,9 @@ pub fn redact_url(raw: &str) -> String {
 pub fn validate_feed_url(raw: &str, enforce_ssrf: bool) -> Result<Url> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return Err(SyndicrateError::InvalidInput("URL must not be empty".into()));
+        return Err(SyndicrateError::InvalidInput(
+            "URL must not be empty".into(),
+        ));
     }
 
     let url = Url::parse(trimmed)

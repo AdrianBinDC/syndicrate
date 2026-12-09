@@ -307,13 +307,8 @@ async fn podcast_search_falls_back_to_apple_on_podcastindex_failure_and_missing_
     assert_eq!(stats.providers.get("apple"), Some(&1));
 
     // Case 2: No PodcastIndex credentials at all -> directly uses Apple fallback
-    let (service_no_pi, _tel2) = build_test_service(
-        None,
-        apple_server.uri(),
-        false,
-        1024 * 1024,
-        clock,
-    );
+    let (service_no_pi, _tel2) =
+        build_test_service(None, apple_server.uri(), false, 1024 * 1024, clock);
     let resp2 = service_no_pi
         .search_podcasts("systems", 5, false)
         .await
@@ -386,7 +381,13 @@ async fn cache_first_conditional_304_refresh_stale_fallback_and_30_day_eviction(
 
     let feed_url = format!("{}/podcast.xml", feed_server.uri());
     let feed = service
-        .create_feed(feed_url, None, vec!["podcasts".into(), "rust".into()], None, true)
+        .create_feed(
+            feed_url,
+            None,
+            vec!["podcasts".into(), "rust".into()],
+            None,
+            true,
+        )
         .await
         .unwrap();
     assert_eq!(feed.title, "Systems Cast");
@@ -395,16 +396,25 @@ async fn cache_first_conditional_304_refresh_stale_fallback_and_30_day_eviction(
 
     // Read within freshness TTL (t0 + 60s < 1800s): pure cache hit, zero extra HTTP calls
     clock.store(t0 + 60, Ordering::SeqCst);
-    let r1 = service.read_feed(feed.id, 10, 0, None, false).await.unwrap();
+    let r1 = service
+        .read_feed(feed.id, 10, 0, None, false)
+        .await
+        .unwrap();
     assert!(r1.from_cache);
     assert!(!r1.not_modified);
     assert_eq!(r1.items.len(), 1);
-    assert_eq!(r1.items[0].audio_url.as_deref(), Some("https://cdn.example.com/sys-001.mp3"));
+    assert_eq!(
+        r1.items[0].audio_url.as_deref(),
+        Some("https://cdn.example.com/sys-001.mp3")
+    );
     assert_eq!(feed_server.received_requests().await.unwrap().len(), 1);
 
     // Advance clock past freshness TTL (t0 + 2000s): triggers conditional GET -> 304 Not Modified
     clock.store(t0 + 2000, Ordering::SeqCst);
-    let r2 = service.read_feed(feed.id, 10, 0, None, false).await.unwrap();
+    let r2 = service
+        .read_feed(feed.id, 10, 0, None, false)
+        .await
+        .unwrap();
     assert!(r2.from_cache);
     assert!(r2.not_modified);
     assert_eq!(r2.items.len(), 1);
@@ -429,7 +439,10 @@ async fn cache_first_conditional_304_refresh_stale_fallback_and_30_day_eviction(
 
     // Advance past freshness TTL again; upstream returns 503 -> serves stale cache gracefully!
     clock.store(t0 + 5000, Ordering::SeqCst);
-    let r4 = service.read_feed(feed.id, 10, 0, None, false).await.unwrap();
+    let r4 = service
+        .read_feed(feed.id, 10, 0, None, false)
+        .await
+        .unwrap();
     assert!(r4.from_cache);
     assert!(r4.stale_fallback);
     assert_eq!(r4.items.len(), 2);
@@ -469,13 +482,7 @@ async fn multi_format_digest_fts5_search_and_crud_lifecycle() {
         .await;
 
     let clock = Arc::new(AtomicI64::new(1_796_740_000));
-    let (service, _tel) = build_test_service(
-        None,
-        apple_server.uri(),
-        false,
-        1024 * 1024,
-        clock,
-    );
+    let (service, _tel) = build_test_service(None, apple_server.uri(), false, 1024 * 1024, clock);
 
     let f_pod = service
         .create_feed(
@@ -580,7 +587,10 @@ async fn ssrf_guard_blocks_private_urls_and_malicious_redirects() {
             .create_feed(bad.to_string(), None, vec![], None, false)
             .await
             .unwrap_err();
-        assert!(matches!(err, SyndicrateError::UnsafeUrl(_)), "expected UnsafeUrl for {bad}, got {err:?}");
+        assert!(
+            matches!(err, SyndicrateError::UnsafeUrl(_)),
+            "expected UnsafeUrl for {bad}, got {err:?}"
+        );
     }
 
     let stats = service.stats().unwrap();
@@ -605,13 +615,8 @@ async fn ssrf_guard_blocks_private_urls_and_malicious_redirects() {
         .await;
 
     let clock2 = Arc::new(AtomicI64::new(1_796_700_000));
-    let (local_service, _t2) = build_test_service(
-        None,
-        feed_server.uri(),
-        false,
-        1024 * 1024,
-        clock2,
-    );
+    let (local_service, _t2) =
+        build_test_service(None, feed_server.uri(), false, 1024 * 1024, clock2);
     let redirected = local_service
         .create_feed(
             format!("{}/old-path", feed_server.uri()),
@@ -664,13 +669,28 @@ async fn rejects_oversized_and_malformed_feeds_with_clean_rollback() {
     );
 
     let err_large = service
-        .create_feed(format!("{}/huge", feed_server.uri()), None, vec![], None, true)
+        .create_feed(
+            format!("{}/huge", feed_server.uri()),
+            None,
+            vec![],
+            None,
+            true,
+        )
         .await
         .unwrap_err();
-    assert!(matches!(err_large, SyndicrateError::ResponseTooLarge { .. }));
+    assert!(matches!(
+        err_large,
+        SyndicrateError::ResponseTooLarge { .. }
+    ));
 
     let err_parse = service
-        .create_feed(format!("{}/broken", feed_server.uri()), None, vec![], None, true)
+        .create_feed(
+            format!("{}/broken", feed_server.uri()),
+            None,
+            vec![],
+            None,
+            true,
+        )
         .await
         .unwrap_err();
     assert!(matches!(err_parse, SyndicrateError::Parse(_)));
@@ -698,17 +718,18 @@ async fn privacy_preserving_telemetry_and_otlp_export_never_leak_pii() {
         .await;
 
     let clock = Arc::new(AtomicI64::new(1_796_700_000));
-    let (service, telemetry) = build_test_service(
-        None,
-        feed_server.uri(),
-        false,
-        1024 * 1024,
-        clock,
-    );
+    let (service, telemetry) =
+        build_test_service(None, feed_server.uri(), false, 1024 * 1024, clock);
 
     let private_url = format!("{}/private/secret-token-xyz987/feed.xml", feed_server.uri());
     let feed = service
-        .create_feed(private_url, Some("My Private Feed Title".into()), vec![], None, true)
+        .create_feed(
+            private_url,
+            Some("My Private Feed Title".into()),
+            vec![],
+            None,
+            true,
+        )
         .await
         .unwrap();
     let _ = service.read_feed(feed.id, 5, 0, None, false).await.unwrap();
@@ -746,16 +767,16 @@ async fn mcp_server_capabilities_resources_and_http_health_work() {
         .await;
 
     let clock = Arc::new(AtomicI64::new(1_796_700_000));
-    let (service, _tel) = build_test_service(
-        None,
-        feed_server.uri(),
-        false,
-        1024 * 1024,
-        clock,
-    );
+    let (service, _tel) = build_test_service(None, feed_server.uri(), false, 1024 * 1024, clock);
 
     let feed = service
-        .create_feed(format!("{}/atom", feed_server.uri()), None, vec!["tech".into()], None, true)
+        .create_feed(
+            format!("{}/atom", feed_server.uri()),
+            None,
+            vec!["tech".into()],
+            None,
+            true,
+        )
         .await
         .unwrap();
 
@@ -802,7 +823,10 @@ async fn mcp_server_capabilities_resources_and_http_health_work() {
         "purge_cache",
         "get_stats",
     ] {
-        assert!(tool_names.contains(&expected), "missing tool {expected}: {tool_names:?}");
+        assert!(
+            tool_names.contains(&expected),
+            "missing tool {expected}: {tool_names:?}"
+        );
     }
 
     let resources = client.list_all_resources().await.unwrap();
@@ -822,7 +846,9 @@ async fn mcp_server_capabilities_resources_and_http_health_work() {
         .unwrap();
     assert_eq!(read_res.contents.len(), 1);
     match &read_res.contents[0] {
-        ResourceContents::TextResourceContents { text, mime_type, .. } => {
+        ResourceContents::TextResourceContents {
+            text, mime_type, ..
+        } => {
             assert_eq!(mime_type.as_deref(), Some("application/json"));
             assert!(text.contains("io_uring Schedulers"));
         }

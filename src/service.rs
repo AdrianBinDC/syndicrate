@@ -432,9 +432,8 @@ impl SyndicrateService {
             self.evict_expired_internal()?
         };
         if all {
-            self.telemetry.record_evictions(
-                (summary.items_deleted + summary.search_entries_deleted) as u64,
-            );
+            self.telemetry
+                .record_evictions((summary.items_deleted + summary.search_entries_deleted) as u64);
         }
         Ok(summary)
     }

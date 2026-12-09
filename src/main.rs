@@ -67,7 +67,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.podcastindex_api_secret.clone(),
     ) {
         (Some(key), Some(secret)) => {
-            info!("PodcastIndex API configured as primary podcast directory (Apple fallback enabled)");
+            info!(
+                "PodcastIndex API configured as primary podcast directory (Apple fallback enabled)"
+            );
             Some(Arc::new(PodcastIndexClient::new(
                 config.podcastindex_base_url.clone(),
                 key,
@@ -125,13 +127,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let export_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
             .build()?;
-        info!(interval_secs = config.otlp_export_interval_secs, "opt-in OTLP metrics exporter enabled");
+        info!(
+            interval_secs = config.otlp_export_interval_secs,
+            "opt-in OTLP metrics exporter enabled"
+        );
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(export_interval);
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                let _ = export_telemetry.export_otlp(&export_client, &otlp_endpoint).await;
+                let _ = export_telemetry
+                    .export_otlp(&export_client, &otlp_endpoint)
+                    .await;
             }
         });
     }

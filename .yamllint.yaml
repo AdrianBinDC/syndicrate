@@ -1,0 +1,14 @@
+extends: default
+
+ignore: |
+  target/
+
+rules:
+  line-length:
+    max: 120
+    allow-non-breakable-inline-mappings: true
+  document-start: disable
+  comments:
+    min-spaces-from-content: 1
+  truthy:
+    check-keys: false
