@@ -1016,3 +1016,241 @@ async fn http_server_serves_health_and_shuts_down_gracefully_on_signal() {
         .expect("HTTP server task panicked");
     assert_eq!(joined, Ok(()));
 }
+
+fn extract_tool_json(result: &rmcp::model::CallToolResult) -> serde_json::Value {
+    assert!(!result.is_error.unwrap_or(false));
+    let first = serde_json::to_value(
+        result
+            .content
+            .first()
+            .expect("expected content block from tool call"),
+    )
+    .unwrap();
+    let text = first["text"]
+        .as_str()
+        .expect("expected text content block from tool call");
+    serde_json::from_str(text).expect("expected valid JSON payload in tool response")
+}
+
+#[tokio::test]
+async fn mcp_digest_and_search_omit_content_text_by_default_and_support_include_content() {
+    let feed_server = MockServer::start().await;
+    let now = chrono::Utc::now();
+    let published_rfc3339 = now.to_rfc3339();
+    let rich_json_feed = json!({
+        "version": "https://jsonfeed.org/version/1.1",
+        "title": "Deep Dive Blog",
+        "home_page_url": "https://deepdive.example.com/",
+        "items": [
+            {
+                "id": "dd-1",
+                "url": "https://deepdive.example.com/compact-payloads",
+                "title": "Compact MCP Payloads",
+                "summary": "Keep agent context lean by default.",
+                "content_text": "Full article body containing unique keyword xylophone_benchmark for FTS5 testing.",
+                "date_published": published_rfc3339
+            }
+        ]
+    });
+
+    Mock::given(method("GET"))
+        .and(path("/deepdive.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(rich_json_feed))
+        .mount(&feed_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(now.timestamp()));
+    let (service, _tel) = build_test_service(None, feed_server.uri(), false, 1024 * 1024, clock);
+    service
+        .create_feed(
+            format!("{}/deepdive.json", feed_server.uri()),
+            None,
+            vec!["ergonomics".into()],
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+    use rmcp::ServiceExt as RmcpServiceExt;
+    let server = SyndicrateServer::new(service);
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server_handle = tokio::spawn(async move {
+        let running = server.serve(server_io).await.unwrap();
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.unwrap();
+
+    // 1. get_digest with default args omits content_text while preserving metadata & summary
+    let digest_default = extract_tool_json(
+        &client
+            .call_tool(CallToolRequestParams::new("get_digest"))
+            .await
+            .unwrap(),
+    );
+    let digest_items = digest_default["items"].as_array().unwrap();
+    assert_eq!(digest_items.len(), 1);
+    let digest_item = &digest_items[0]["item"];
+    assert_eq!(digest_item["title"], "Compact MCP Payloads");
+    assert_eq!(
+        digest_item["summary"],
+        "Keep agent context lean by default."
+    );
+    assert_eq!(
+        digest_item["link"],
+        "https://deepdive.example.com/compact-payloads"
+    );
+    assert!(
+        digest_item.get("content_text").is_none(),
+        "expected get_digest default payload to omit content_text, got: {digest_item}"
+    );
+
+    // 2. get_digest with include_content: true returns full content_text
+    let digest_full_args = json!({ "include_content": true })
+        .as_object()
+        .cloned()
+        .unwrap();
+    let digest_full = extract_tool_json(
+        &client
+            .call_tool(CallToolRequestParams::new("get_digest").with_arguments(digest_full_args))
+            .await
+            .unwrap(),
+    );
+    let digest_full_item = &digest_full["items"].as_array().unwrap()[0]["item"];
+    assert!(
+        digest_full_item["content_text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("xylophone_benchmark"),
+        "expected get_digest with include_content=true to include content_text, got: {digest_full_item}"
+    );
+
+    // 3. search_items with default args matches against content_text in FTS5 yet omits content_text in payload
+    let search_default_args = json!({ "query": "xylophone_benchmark" })
+        .as_object()
+        .cloned()
+        .unwrap();
+    let search_default = extract_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("search_items").with_arguments(search_default_args),
+            )
+            .await
+            .unwrap(),
+    );
+    let search_items = search_default["items"].as_array().unwrap();
+    assert_eq!(search_items.len(), 1);
+    let search_item = &search_items[0]["item"];
+    assert_eq!(search_item["title"], "Compact MCP Payloads");
+    assert_eq!(
+        search_item["summary"],
+        "Keep agent context lean by default."
+    );
+    assert_eq!(
+        search_item["link"],
+        "https://deepdive.example.com/compact-payloads"
+    );
+    assert!(
+        search_item.get("content_text").is_none(),
+        "expected search_items default payload to omit content_text, got: {search_item}"
+    );
+
+    // 4. search_items with include_content: true includes content_text
+    let search_full_args = json!({ "query": "xylophone_benchmark", "include_content": true })
+        .as_object()
+        .cloned()
+        .unwrap();
+    let search_full = extract_tool_json(
+        &client
+            .call_tool(CallToolRequestParams::new("search_items").with_arguments(search_full_args))
+            .await
+            .unwrap(),
+    );
+    let search_full_item = &search_full["items"].as_array().unwrap()[0]["item"];
+    assert!(
+        search_full_item["content_text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("xylophone_benchmark"),
+        "expected search_items with include_content=true to include content_text, got: {search_full_item}"
+    );
+
+    let _ = client.cancel().await;
+    let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn mcp_tool_schemas_document_relative_since_and_purge_cache_validator_reset() {
+    let clock = Arc::new(AtomicI64::new(1_796_700_000));
+    let (service, _tel) = build_test_service(
+        None,
+        "http://127.0.0.1:1".to_string(),
+        false,
+        1024 * 1024,
+        clock,
+    );
+
+    use rmcp::ServiceExt as RmcpServiceExt;
+    let server = SyndicrateServer::new(service);
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server_handle = tokio::spawn(async move {
+        let running = server.serve(server_io).await.unwrap();
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.unwrap();
+
+    let tools = client.list_all_tools().await.unwrap();
+    let find_tool = |name: &str| -> serde_json::Value {
+        let tool = tools
+            .iter()
+            .find(|t| t.name.as_ref() == name)
+            .unwrap_or_else(|| panic!("missing tool {name}"));
+        serde_json::to_value(tool).unwrap()
+    };
+
+    // read_feed.since documents relative windows like "24h" / "7d"
+    let read_feed = find_tool("read_feed");
+    let read_since_desc = read_feed["inputSchema"]["properties"]["since"]["description"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        read_since_desc.contains("24h") && read_since_desc.contains("7d"),
+        "expected read_feed.since description to mention relative windows like 24h / 7d, got: {read_since_desc:?}"
+    );
+
+    // purge_cache tool and `all` property document ETag/Last-Modified validator reset
+    let purge_cache = find_tool("purge_cache");
+    let purge_tool_desc = purge_cache["description"].as_str().unwrap_or_default();
+    let purge_all_desc = purge_cache["inputSchema"]["properties"]["all"]["description"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        purge_tool_desc.contains("ETag") && purge_tool_desc.contains("Last-Modified"),
+        "expected purge_cache tool description to document ETag/Last-Modified reset, got: {purge_tool_desc:?}"
+    );
+    assert!(
+        purge_all_desc.contains("ETag") && purge_all_desc.contains("Last-Modified"),
+        "expected purge_cache.all description to document ETag/Last-Modified reset, got: {purge_all_desc:?}"
+    );
+
+    // get_digest and search_items expose include_content boolean property
+    for tool_name in ["get_digest", "search_items"] {
+        let tool = find_tool(tool_name);
+        let prop = &tool["inputSchema"]["properties"]["include_content"];
+        assert_eq!(
+            prop["type"].as_str(),
+            Some("boolean"),
+            "expected {tool_name}.include_content to be a boolean schema property, got: {prop}"
+        );
+        assert!(
+            prop["description"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("content_text"),
+            "expected {tool_name}.include_content description to mention content_text, got: {prop}"
+        );
+    }
+
+    let _ = client.cancel().await;
+    let _ = server_handle.await;
+}

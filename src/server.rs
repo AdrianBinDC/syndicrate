@@ -84,7 +84,7 @@ pub struct ReadFeedArgs {
     /// Pagination offset (default: 0).
     #[serde(default)]
     pub offset: usize,
-    /// Only return items published on or after this ISO-8601/RFC3339 timestamp or Unix epoch seconds.
+    /// Only return items published on or after this ISO-8601/RFC3339 timestamp, Unix epoch seconds, or relative window like "24h" / "7d".
     pub since: Option<String>,
     /// Bypass freshness TTL and force a network check (default: false).
     #[serde(default)]
@@ -106,6 +106,9 @@ pub struct DigestArgs {
     /// Refresh stale feeds (past freshness TTL) before building the digest (default: true).
     #[serde(default = "default_true")]
     pub refresh_stale: bool,
+    /// Include full article/episode `content_text` on returned items (default: false, returning compact metadata and `summary`).
+    #[serde(default)]
+    pub include_content: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -124,6 +127,9 @@ pub struct SearchItemsArgs {
     /// Pagination offset (default: 0).
     #[serde(default)]
     pub offset: usize,
+    /// Include full article/episode `content_text` on returned items (default: false, returning compact metadata and `summary`; FTS5 still searches full `content_text`).
+    #[serde(default)]
+    pub include_content: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -140,7 +146,7 @@ pub struct SearchPodcastsArgs {
 
 #[derive(Debug, Deserialize, Default, JsonSchema)]
 pub struct PurgeCacheArgs {
-    /// When true, clears all cached items and search responses (subscriptions are preserved). When false (default), evicts only entries older than the retention window.
+    /// When true, clears all cached items, search responses, and per-feed ETag/Last-Modified validators so subsequent fetches repopulate items instead of returning 304 Not Modified (subscriptions are preserved). When false (default), evicts only entries older than the retention window.
     #[serde(default)]
     pub all: bool,
 }
@@ -372,7 +378,7 @@ impl SyndicrateServer {
 
     #[tool(
         name = "get_digest",
-        description = "Build a chronological digest of recent articles and podcast episodes across all feeds or a specific tag (default window: last 7d)."
+        description = "Build a chronological digest of recent articles and podcast episodes across all feeds or a specific tag (default window: last 7d). Omits full content_text by default for compact payloads; set include_content=true to include it."
     )]
     async fn get_digest(
         &self,
@@ -382,7 +388,8 @@ impl SyndicrateServer {
             let now = Utc::now().timestamp();
             let since_str = args.since.as_deref().unwrap_or("7d");
             let since = parse_since(Some(since_str), now)?;
-            self.service
+            let mut digest = self
+                .service
                 .get_digest(
                     args.tag.as_deref(),
                     since,
@@ -390,14 +397,20 @@ impl SyndicrateServer {
                     args.offset,
                     args.refresh_stale,
                 )
-                .await
+                .await?;
+            if !args.include_content {
+                for entry in &mut digest.items {
+                    entry.item.content_text = None;
+                }
+            }
+            Ok(digest)
         })
         .await
     }
 
     #[tool(
         name = "search_items",
-        description = "Full-text search (SQLite FTS5) across cached articles and podcast episodes, optionally filtered by feed_id, tag, or since timestamp."
+        description = "Full-text search (SQLite FTS5) across cached articles and podcast episodes, optionally filtered by feed_id, tag, or since timestamp. Always searches full content_text but omits it from returned items by default; set include_content=true to include it."
     )]
     async fn search_items(
         &self,
@@ -406,7 +419,7 @@ impl SyndicrateServer {
         self.tracked("search_items", || async move {
             let now = Utc::now().timestamp();
             let since = parse_since(args.since.as_deref(), now)?;
-            let items = self.service.search_items(
+            let mut items = self.service.search_items(
                 &args.query,
                 args.feed_id,
                 args.tag.as_deref(),
@@ -414,6 +427,11 @@ impl SyndicrateServer {
                 args.limit,
                 args.offset,
             )?;
+            if !args.include_content {
+                for entry in &mut items {
+                    entry.item.content_text = None;
+                }
+            }
             Ok(json!({ "count": items.len(), "items": items }))
         })
         .await
@@ -437,7 +455,7 @@ impl SyndicrateServer {
 
     #[tool(
         name = "purge_cache",
-        description = "Evict expired cache entries older than the configured retention window (default 30 days), or clear all cached items when all=true. Never deletes feed subscriptions."
+        description = "Evict expired cache entries older than the configured retention window (default 30 days), or when all=true clear all cached items, search responses, and per-feed ETag/Last-Modified validators so subsequent fetches repopulate items instead of returning 304 Not Modified. Never deletes feed subscriptions."
     )]
     async fn purge_cache(
         &self,
