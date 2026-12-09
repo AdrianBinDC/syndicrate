@@ -48,7 +48,7 @@ impl Default for Config {
             podcastindex_base_url: "https://api.podcastindex.org/api/1.0".to_string(),
             apple_base_url: "https://itunes.apple.com".to_string(),
             user_agent: format!(
-                "syndicrate/{} (+https://github.com/syndicrate)",
+                "syndicrate/{} (+https://github.com/AdrianBinDC/syndicrate)",
                 env!("CARGO_PKG_VERSION")
             ),
             http_timeout_secs: 20,

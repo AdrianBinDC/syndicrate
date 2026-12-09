@@ -459,7 +459,7 @@ impl SyndicrateServer {
     }
 }
 
-#[tool_handler(name = "syndicrate", version = "0.1.0", router = self.tool_router)]
+#[tool_handler(name = "syndicrate", version = "0.1.0-alpha.1", router = self.tool_router)]
 impl ServerHandler for SyndicrateServer {
     fn get_info(&self) -> ServerConfig {
         let capabilities = ServerCapabilities::builder()
