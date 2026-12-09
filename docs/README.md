@@ -22,6 +22,96 @@ Index of architecture, repository layout, and upstream API references for `syndi
 | `tests/integration_tests.rs` | Core end-to-end mocked tests (`wiremock` + in-memory SQLite, zero live network calls) |
 | `tests/podcastindex_tests.rs` | Mocked PodcastIndex feed/episode lookup, Podcasting 2.0 metadata, and fallback tests |
 
+## Architecture (UML)
+
+### Component & Trait Structure
+
+```mermaid
+classDiagram
+    class McpClient["MCP Client (Hermes / Claude / Cursor)"]
+    class HttpTransport["Streamable HTTP (src/http.rs)"]
+    class SyndicrateServer["SyndicrateServer (src/server.rs)"]
+    class SyndicrateService["SyndicrateService (src/service.rs)"]
+    class Store["Store (SQLite + FTS5)"]
+    class Telemetry["Telemetry (Local + Optional OTLP)"]
+    class PodcastDirectory {
+        <<trait>>
+        +search(query, max_results)
+        +lookup_feed_by_url(url)
+        +fetch_episodes_by_feed_id(feed_id, since, max)
+    }
+    class FallbackPodcastDirectory
+    class PodcastIndexClient["PodcastIndexClient (Primary)"]
+    class ApplePodcastsClient["ApplePodcastsClient (Fallback)"]
+    class FeedFetcher {
+        <<trait>>
+        +fetch(url, etag, last_modified)
+    }
+    class ReqwestFeedFetcher["ReqwestFeedFetcher + SSRF Guard"]
+    class FeedParser["Parser (feed-rs + HTML/Entity Cleaner)"]
+
+    McpClient --> HttpTransport : JSON-RPC /mcp
+    HttpTransport --> SyndicrateServer : rmcp Service
+    SyndicrateServer --> SyndicrateService : 11 tools + 3 resources
+    SyndicrateService --> Store : feeds, items, FTS5, search_cache
+    SyndicrateService --> Telemetry : zero-PII counters & latencies
+    SyndicrateService --> PodcastDirectory
+    SyndicrateService --> FeedFetcher
+    SyndicrateService --> FeedParser
+    PodcastDirectory <|.. FallbackPodcastDirectory
+    PodcastDirectory <|.. PodcastIndexClient
+    PodcastDirectory <|.. ApplePodcastsClient
+    FallbackPodcastDirectory o-- PodcastIndexClient : primary (optional)
+    FallbackPodcastDirectory o-- ApplePodcastsClient : fallback
+    FeedFetcher <|.. ReqwestFeedFetcher
+```
+
+### Feed Refresh Sequence (`read_feed`)
+
+```mermaid
+sequenceDiagram
+    actor Client as MCP Client
+    participant Svc as SyndicrateService
+    participant DB as SQLite Store
+    participant PI as PodcastIndex API
+    participant Origin as Feed Host (RSS/Atom/JSON)
+
+    Client->>Svc: read_feed(feed_id, limit, offset, force_refresh)
+    Svc->>DB: get_feed(feed_id)
+    alt Fresh within TTL and not force_refresh
+        Svc->>DB: list_items(feed_id, limit, offset)
+        DB-->>Client: Cached items (from_cache: true)
+    else Stale or force_refresh
+        opt PodcastIndex configured and feed not known non-podcast
+            opt No cached podcastindex_id
+                Svc->>PI: GET /podcasts/byfeedurl?url=...
+                PI-->>Svc: podcastindex_id + metadata (or empty)
+            end
+            opt podcastindex_id found
+                Svc->>PI: GET /episodes/byfeedid?id=...&fulltext=true
+                PI-->>Svc: Episodes + Podcasting 2.0 metadata
+                Svc->>DB: record_fetch_metadata + upsert_items
+                DB-->>Client: Fresh items (PodcastIndex)
+            end
+        end
+        alt Not in PodcastIndex or PodcastIndex error
+            Svc->>Origin: Conditional GET (If-None-Match / If-Modified-Since)
+            alt HTTP 304 Not Modified
+                Origin-->>Svc: 304 Not Modified
+                Svc->>DB: Touch last_fetched_at
+                DB-->>Client: Cached items (not_modified: true)
+            else HTTP 200 OK
+                Origin-->>Svc: Feed XML / JSON body
+                Svc->>DB: parse_feed + record_fetch_metadata + upsert_items
+                DB-->>Client: Fresh items (direct)
+            else Network error with existing cache
+                Svc->>DB: list_items (stale fallback)
+                DB-->>Client: Stale cached items (stale_fallback: true)
+            end
+        end
+    end
+```
+
 ## Data Flow Overview
 
 1. **Podcast Discovery (`search_podcasts`):** Checks local SQLite `search_cache` → queries PodcastIndex `/search/byterm` (`similar=true`, `fulltext=true`) when credentials are set → automatically falls back to Apple iTunes Search API if credentials are absent or PodcastIndex fails.
