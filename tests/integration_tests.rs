@@ -782,6 +782,8 @@ async fn mcp_server_capabilities_resources_and_http_health_work() {
 
     let server = SyndicrateServer::new(service);
     let info = server.get_info();
+    assert_eq!(info.server_info.name, "syndicrate");
+    assert_eq!(info.server_info.version, env!("CARGO_PKG_VERSION"));
     assert!(info.capabilities.tools.is_some());
     assert!(info.capabilities.resources.is_some());
     assert!(info.instructions.as_deref().unwrap().contains("syndicrate"));

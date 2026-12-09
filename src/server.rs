@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, ListResourceTemplatesResult, ListResourcesResult,
+    CallToolResult, ContentBlock, Implementation, ListResourceTemplatesResult, ListResourcesResult,
     PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
     Resource, ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig,
 };
@@ -466,7 +466,10 @@ impl ServerHandler for SyndicrateServer {
             .enable_tools()
             .enable_resources()
             .build();
-        let mut config = ServerConfig::new(capabilities);
+        let server_info = Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
+            .with_title("syndicrate")
+            .with_description(env!("CARGO_PKG_DESCRIPTION"));
+        let mut config = ServerConfig::new(capabilities).with_server_info(server_info);
         config.instructions = Some(SERVER_INSTRUCTIONS.to_string());
         config
     }
