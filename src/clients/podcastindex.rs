@@ -2,6 +2,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use reqwest::header::USER_AGENT;
+use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::Value;
 use sha1::{Digest, Sha1};
@@ -61,11 +62,11 @@ impl PodcastIndexClient {
             user_agent,
         })
     }
-    async fn signed_get_json<T: serde::de::DeserializeOwned>(
+    async fn signed_get(
         &self,
         endpoint: &str,
         query: &[(&str, String)],
-    ) -> Result<T> {
+    ) -> Result<reqwest::Response> {
         let unix_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|e| SyndicrateError::Network(format!("system clock error: {e}")))?
@@ -73,8 +74,7 @@ impl PodcastIndexClient {
         let auth_hash = compute_auth_hash(&self.api_key, &self.api_secret, unix_secs);
         let url = format!("{}/{}", self.base_url, endpoint.trim_start_matches('/'));
 
-        let resp = self
-            .client
+        self.client
             .get(&url)
             .query(query)
             .header(USER_AGENT, &self.user_agent)
@@ -83,7 +83,15 @@ impl PodcastIndexClient {
             .header("Authorization", auth_hash)
             .send()
             .await
-            .map_err(|e| SyndicrateError::Network(format!("podcastindex request failed: {e}")))?;
+            .map_err(|e| SyndicrateError::Network(format!("podcastindex request failed: {e}")))
+    }
+
+    async fn signed_get_json<T: serde::de::DeserializeOwned>(
+        &self,
+        endpoint: &str,
+        query: &[(&str, String)],
+    ) -> Result<T> {
+        let resp = self.signed_get(endpoint, query).await?;
 
         if !resp.status().is_success() {
             return Err(SyndicrateError::ProviderUnavailable(format!(
@@ -417,8 +425,22 @@ impl PodcastDirectory for PodcastIndexClient {
 
     async fn lookup_feed_by_url(&self, url: &str) -> Result<Option<PodcastFeedLookup>> {
         let params = [("url", url.to_string())];
-        let body: ApiFeedLookupResponse =
-            self.signed_get_json("podcasts/byfeedurl", &params).await?;
+        let resp = self.signed_get("podcasts/byfeedurl", &params).await?;
+        let status = resp.status();
+        // PodcastIndex returns HTTP 400 (or 404) when a feed URL is not indexed in its directory.
+        if matches!(status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND) {
+            return Ok(None);
+        }
+        if !status.is_success() {
+            return Err(SyndicrateError::ProviderUnavailable(format!(
+                "podcastindex returned HTTP {}",
+                status.as_u16()
+            )));
+        }
+        let body: ApiFeedLookupResponse = resp
+            .json()
+            .await
+            .map_err(|e| SyndicrateError::Parse(format!("podcastindex JSON parse failed: {e}")))?;
         parse_feed_lookup(body)
     }
 

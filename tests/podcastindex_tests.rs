@@ -10,6 +10,7 @@ use syndicrate::clients::feed::ReqwestFeedFetcher;
 use syndicrate::clients::podcastindex::PodcastIndexClient;
 use syndicrate::clients::{FallbackPodcastDirectory, PodcastDirectory};
 use syndicrate::config::Config;
+use syndicrate::error::SyndicrateError;
 use syndicrate::service::{Clock, SyndicrateService};
 use syndicrate::store::{Store, UpdateFeedPatch};
 use syndicrate::telemetry::Telemetry;
@@ -400,4 +401,143 @@ async fn podcastindex_error_falls_back_gracefully_to_direct_rss_fetch() {
     assert_eq!(read.items.len(), 1);
     assert_eq!(read.items[0].title, "Fallback Episode 1");
     assert_eq!(read.items[0].duration_secs, Some(754)); // 12:34
+}
+
+fn build_pi_client(base_url: String) -> PodcastIndexClient {
+    PodcastIndexClient::new(
+        base_url,
+        "test-pi-key".to_string(),
+        "test-pi-secret".to_string(),
+        "syndicrate-test/0.1".to_string(),
+        10,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn lookup_feed_by_url_returns_ok_none_on_http_400() {
+    let pi_server = MockServer::start().await;
+    let feed_url = "https://blog.example.com/atom.xml";
+
+    Mock::given(method("GET"))
+        .and(path("/podcasts/byfeedurl"))
+        .and(query_param("url", feed_url))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "status": "false",
+            "description": "Feed not found."
+        })))
+        .expect(1)
+        .mount(&pi_server)
+        .await;
+
+    let client = build_pi_client(pi_server.uri());
+    let result = client.lookup_feed_by_url(feed_url).await.unwrap();
+    assert_eq!(result, None);
+}
+
+#[tokio::test]
+async fn lookup_feed_by_url_returns_ok_none_on_http_404() {
+    let pi_server = MockServer::start().await;
+    let feed_url = "https://unindexed.example.com/feed.xml";
+
+    Mock::given(method("GET"))
+        .and(path("/podcasts/byfeedurl"))
+        .and(query_param("url", feed_url))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&pi_server)
+        .await;
+
+    let client = build_pi_client(pi_server.uri());
+    let result = client.lookup_feed_by_url(feed_url).await.unwrap();
+    assert_eq!(result, None);
+}
+
+#[tokio::test]
+async fn lookup_feed_by_url_returns_provider_unavailable_on_http_503() {
+    let pi_server = MockServer::start().await;
+    let feed_url = "https://show.example.com/podcast.rss";
+
+    Mock::given(method("GET"))
+        .and(path("/podcasts/byfeedurl"))
+        .and(query_param("url", feed_url))
+        .respond_with(ResponseTemplate::new(503))
+        .expect(1)
+        .mount(&pi_server)
+        .await;
+
+    let client = build_pi_client(pi_server.uri());
+    let err = client.lookup_feed_by_url(feed_url).await.unwrap_err();
+    assert!(
+        matches!(&err, SyndicrateError::ProviderUnavailable(msg) if msg.contains("503")),
+        "expected ProviderUnavailable(503), got: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn other_statuses_and_endpoints_still_return_provider_unavailable() {
+    let pi_server = MockServer::start().await;
+    let feed_url = "https://show.example.com/podcast.rss";
+
+    Mock::given(method("GET"))
+        .and(path("/podcasts/byfeedurl"))
+        .and(query_param("url", "https://auth-fail.example.com/rss"))
+        .respond_with(ResponseTemplate::new(401))
+        .expect(1)
+        .mount(&pi_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/podcasts/byfeedurl"))
+        .and(query_param("url", feed_url))
+        .respond_with(ResponseTemplate::new(429))
+        .expect(1)
+        .mount(&pi_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/search/byterm"))
+        .respond_with(ResponseTemplate::new(400))
+        .expect(1)
+        .mount(&pi_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/episodes/byfeedid"))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&pi_server)
+        .await;
+
+    let client = build_pi_client(pi_server.uri());
+
+    let err_401 = client
+        .lookup_feed_by_url("https://auth-fail.example.com/rss")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err_401, SyndicrateError::ProviderUnavailable(msg) if msg.contains("401")),
+        "expected ProviderUnavailable(401), got: {err_401:?}"
+    );
+
+    let err_429 = client.lookup_feed_by_url(feed_url).await.unwrap_err();
+    assert!(
+        matches!(&err_429, SyndicrateError::ProviderUnavailable(msg) if msg.contains("429")),
+        "expected ProviderUnavailable(429), got: {err_429:?}"
+    );
+
+    let err_search = client.search("rust", 5).await.unwrap_err();
+    assert!(
+        matches!(&err_search, SyndicrateError::ProviderUnavailable(msg) if msg.contains("400")),
+        "expected ProviderUnavailable(400) for /search/byterm, got: {err_search:?}"
+    );
+
+    let err_episodes = client
+        .fetch_episodes_by_feed_id(75075, None, 10)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err_episodes, SyndicrateError::ProviderUnavailable(msg) if msg.contains("404")),
+        "expected ProviderUnavailable(404) for /episodes/byfeedid, got: {err_episodes:?}"
+    );
 }
