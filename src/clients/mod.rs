@@ -2,11 +2,12 @@ pub mod apple;
 pub mod feed;
 pub mod podcastindex;
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::error::{Result, SyndicrateError};
 use crate::telemetry::Telemetry;
@@ -139,7 +140,13 @@ pub trait PodcastDirectory: Send + Sync {
     }
 }
 
-/// Podcast directory that tries PodcastIndex first and falls back to Apple iTunes Search API.
+/// Normalize a podcast feed URL for case- and trailing-slash-insensitive deduplication.
+fn normalize_feed_url(url: &str) -> String {
+    url.trim().trim_end_matches('/').to_ascii_lowercase()
+}
+
+/// Podcast directory that tries PodcastIndex first and falls back to or supplements sparse results
+/// with Apple iTunes Search API.
 pub struct FallbackPodcastDirectory {
     primary: Option<Arc<dyn PodcastDirectory>>,
     fallback: Arc<dyn PodcastDirectory>,
@@ -165,8 +172,63 @@ impl PodcastDirectory for FallbackPodcastDirectory {
     async fn search(&self, query: &str, max_results: usize) -> Result<PodcastSearchResponse> {
         if let Some(primary) = &self.primary {
             match primary.search(query, max_results).await {
-                Ok(resp) => {
+                Ok(mut resp) => {
                     self.telemetry.record_provider_call("podcastindex");
+                    if resp.results.len() < max_results {
+                        let primary_count = resp.results.len();
+                        match self.fallback.search(query, max_results).await {
+                            Ok(apple_resp) => {
+                                let mut seen: HashSet<String> = resp
+                                    .results
+                                    .iter()
+                                    .map(|r| normalize_feed_url(&r.feed_url))
+                                    .collect();
+                                let mut appended = 0usize;
+                                for candidate in apple_resp.results {
+                                    if resp.results.len() >= max_results {
+                                        break;
+                                    }
+                                    if seen.insert(normalize_feed_url(&candidate.feed_url)) {
+                                        resp.results.push(candidate);
+                                        appended += 1;
+                                    }
+                                }
+                                if appended > 0 {
+                                    self.telemetry.record_provider_call("apple");
+                                    self.telemetry.record_provider_fallback();
+                                    resp.fallback_used = true;
+                                    resp.provider = if primary_count == 0 {
+                                        "apple".to_string()
+                                    } else {
+                                        "podcastindex+apple".to_string()
+                                    };
+                                } else {
+                                    debug!(
+                                        provider = "apple",
+                                        primary_count,
+                                        "apple supplement returned no new unique podcast results"
+                                    );
+                                }
+                            }
+                            Err(err) => {
+                                // Never log search query, URLs, or credentials.
+                                let error_kind = match err {
+                                    SyndicrateError::ProviderUnavailable(_) => {
+                                        "provider_unavailable"
+                                    }
+                                    SyndicrateError::Network(_) => "network",
+                                    SyndicrateError::Parse(_) => "parse",
+                                    _ => "other",
+                                };
+                                debug!(
+                                    provider = "apple",
+                                    error_kind,
+                                    primary_count,
+                                    "apple supplement failed; returning primary results"
+                                );
+                            }
+                        }
+                    }
                     return Ok(resp);
                 }
                 Err(err) => {
