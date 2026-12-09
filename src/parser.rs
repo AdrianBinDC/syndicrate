@@ -500,7 +500,16 @@ fn parse_html_tag(rest: &str) -> Option<ParsedTag<'_>> {
         return None;
     }
 
-    let next_byte = *bytes.get(name_end)?;
+    // Truncated tag cut off right after the tag name at EOF (e.g. `</p`, `<div`).
+    let Some(&next_byte) = bytes.get(name_end) else {
+        return Some(ParsedTag {
+            consumed: bytes.len(),
+            name,
+            is_closing,
+            is_self_closing: false,
+        });
+    };
+
     if is_closing {
         if !(next_byte == b'>' || next_byte.is_ascii_whitespace()) {
             return None;
@@ -520,7 +529,13 @@ fn parse_html_tag(rest: &str) -> Option<ParsedTag<'_>> {
                 _ => return None,
             }
         }
-        return None;
+        // Truncated closing tag with trailing whitespace at EOF (e.g. `</p   `).
+        return Some(ParsedTag {
+            consumed: bytes.len(),
+            name,
+            is_closing: true,
+            is_self_closing: false,
+        });
     }
 
     if !(next_byte == b'>' || next_byte == b'/' || next_byte.is_ascii_whitespace()) {
@@ -555,7 +570,14 @@ fn parse_html_tag(rest: &str) -> Option<ParsedTag<'_>> {
         pos += 1;
     }
 
-    None
+    // Truncated opening tag running to EOF without a closing `>` (and without an unquoted `<`),
+    // e.g. `<a href="https://podcastindex.social/@`.
+    Some(ParsedTag {
+        consumed: bytes.len(),
+        name,
+        is_closing: false,
+        is_self_closing: false,
+    })
 }
 
 fn find_closing_tag_end(rest: &str, tag_name: &str) -> Option<usize> {
@@ -1385,5 +1407,52 @@ mod tests {
         assert_eq!(clean_text("x <", 500), "x <");
         assert_eq!(clean_text("visible<!-- unclosed comment", 500), "visible");
         assert_eq!(clean_text("visible<script>unclosed script", 500), "visible");
+    }
+
+    #[test]
+    fn strips_truncated_trailing_html_tags_at_eof_while_preserving_non_html() {
+        // Truncated opening tag with attribute at EOF
+        assert_eq!(
+            clean_text(r#"Will they?" <a href="https://podcastindex.social/@"#, 500),
+            "Will they?\""
+        );
+
+        // Truncated anchor tag inside list item (real PodcastIndex 3000-char cutoff)
+        assert_eq!(
+            clean_text(r#"<li>Jeff May</li><li><a href="https://www.jendr"#, 500),
+            "Jeff May"
+        );
+
+        // Truncated closing tag at EOF
+        assert_eq!(clean_text("<p>Hello world</p", 500), "Hello world");
+        assert_eq!(clean_text("<p>Hello world</p   ", 500), "Hello world");
+
+        // Truncated opening tag with attribute/whitespace/self-closing slash at EOF
+        assert_eq!(clean_text("<p>Hello <span class=\"foo", 500), "Hello");
+        assert_eq!(
+            clean_text(r#"End <img src="https://example.com/pic"#, 500),
+            "End"
+        );
+        assert_eq!(
+            clean_text(r#"<p>Hello <a href="https://example.com""#, 500),
+            "Hello"
+        );
+        assert_eq!(clean_text("<p>Hello <br/", 500), "Hello");
+        assert_eq!(clean_text("<p>Hello <div", 500), "Hello");
+        assert_eq!(clean_text(r#"<p>Hello <a title="1 < 2"#, 500), "Hello");
+        assert_eq!(
+            clean_text(r#"Visible <script src="https://example.com/a"#, 500),
+            "Visible"
+        );
+
+        // Preserve non-HTML `<` at EOF, unclosed generics, and comparisons
+        assert_eq!(clean_text("x <", 500), "x <");
+        assert_eq!(clean_text("Option<u32", 500), "Option<u32");
+        assert_eq!(clean_text("a < b", 500), "a < b");
+        assert_eq!(
+            clean_text("fn foo<T>(x: Option<u32>)", 500),
+            "fn foo<T>(x: Option<u32>)"
+        );
+        assert_eq!(clean_text("if a<b && c < d", 500), "if a<b && c < d");
     }
 }
