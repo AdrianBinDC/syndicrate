@@ -294,8 +294,11 @@ impl SyndicrateServer {
         &self,
         Parameters(args): Parameters<FeedIdArgs>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.tracked("get_feed", || async move { self.service.get_feed(args.feed_id) })
-            .await
+        self.tracked(
+            "get_feed",
+            || async move { self.service.get_feed(args.feed_id) },
+        )
+        .await
     }
 
     #[tool(
@@ -506,13 +509,12 @@ impl ServerHandler for SyndicrateServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> std::result::Result<ListResourceTemplatesResult, ErrorData> {
-        let templates = vec![ResourceTemplate::new(
-            "rss://feeds/{id}/items",
-            "feed-items",
-        )
-        .with_title("Feed Items")
-        .with_description("Recent cached items/episodes for feed {id}")
-        .with_mime_type("application/json")];
+        let templates = vec![
+            ResourceTemplate::new("rss://feeds/{id}/items", "feed-items")
+                .with_title("Feed Items")
+                .with_description("Recent cached items/episodes for feed {id}")
+                .with_mime_type("application/json"),
+        ];
         Ok(ListResourceTemplatesResult::with_all_items(templates))
     }
 
@@ -561,9 +563,15 @@ mod tests {
     fn parses_since_formats() {
         let now = 1_700_000_000i64;
         assert_eq!(parse_since(None, now).unwrap(), None);
-        assert_eq!(parse_since(Some("1699990000"), now).unwrap(), Some(1_699_990_000));
+        assert_eq!(
+            parse_since(Some("1699990000"), now).unwrap(),
+            Some(1_699_990_000)
+        );
         assert_eq!(parse_since(Some("24h"), now).unwrap(), Some(now - 86_400));
-        assert_eq!(parse_since(Some("7d"), now).unwrap(), Some(now - 7 * 86_400));
+        assert_eq!(
+            parse_since(Some("7d"), now).unwrap(),
+            Some(now - 7 * 86_400)
+        );
         assert_eq!(parse_since(Some("30m"), now).unwrap(), Some(now - 1_800));
         assert_eq!(
             parse_since(Some("2026-12-08T00:00:00Z"), now).unwrap(),

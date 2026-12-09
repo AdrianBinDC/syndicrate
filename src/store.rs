@@ -630,9 +630,10 @@ impl Store {
                  ORDER BY bm25(items_fts), COALESCE(i.published_at, i.cached_at) DESC
                  LIMIT ?5 OFFSET ?6",
             )?;
-            let rows = stmt.query_map(params![fts_query, t, feed_id, since, limit, offset], |r| {
-                Ok((row_to_item(r)?, r.get::<_, String>(13)?))
-            })?;
+            let rows = stmt
+                .query_map(params![fts_query, t, feed_id, since, limit, offset], |r| {
+                    Ok((row_to_item(r)?, r.get::<_, String>(13)?))
+                })?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         } else {
             let mut stmt = self.conn.prepare(
@@ -707,10 +708,8 @@ impl Store {
     /// Evict items and search cache entries older than `cutoff_ts`.
     pub fn purge_expired(&self, cutoff_ts: i64) -> Result<PurgeSummary> {
         let tx = self.conn.unchecked_transaction()?;
-        let items_deleted = tx.execute(
-            "DELETE FROM items WHERE cached_at < ?1",
-            params![cutoff_ts],
-        )?;
+        let items_deleted =
+            tx.execute("DELETE FROM items WHERE cached_at < ?1", params![cutoff_ts])?;
         let search_entries_deleted = tx.execute(
             "DELETE FROM search_cache WHERE cached_at < ?1",
             params![cutoff_ts],
@@ -846,7 +845,11 @@ mod tests {
         let store = Store::open_in_memory().unwrap();
         let f1 = store
             .create_feed(
-                sample_feed("https://a.example/rss", "Alpha", &["Tech", " rust ", "tech"]),
+                sample_feed(
+                    "https://a.example/rss",
+                    "Alpha",
+                    &["Tech", " rust ", "tech"],
+                ),
                 1000,
             )
             .unwrap();
@@ -860,7 +863,10 @@ mod tests {
             .unwrap();
         assert_eq!(store.list_feeds(None, None).unwrap().len(), 2);
         assert_eq!(store.list_feeds(Some("RUST"), None).unwrap().len(), 1);
-        assert_eq!(store.list_feeds(Some("podcasts"), None).unwrap()[0].id, f2.id);
+        assert_eq!(
+            store.list_feeds(Some("podcasts"), None).unwrap()[0].id,
+            f2.id
+        );
 
         // Duplicate URL rejected as Conflict
         let dup = store.create_feed(sample_feed("https://a.example/rss", "Dup", &[]), 1002);
@@ -893,7 +899,10 @@ mod tests {
     fn fts5_search_digest_and_retention_eviction() {
         let store = Store::open_in_memory().unwrap();
         let f1 = store
-            .create_feed(sample_feed("https://a.example/rss", "Rust Blog", &["tech"]), 100)
+            .create_feed(
+                sample_feed("https://a.example/rss", "Rust Blog", &["tech"]),
+                100,
+            )
             .unwrap();
 
         let items = [
@@ -949,12 +958,18 @@ mod tests {
         assert_eq!(purged.items_deleted, 1);
         assert_eq!(purged.search_entries_deleted, 1);
         assert_eq!(store.list_items(f1.id, 10, 0, None).unwrap().len(), 1);
-        assert!(store.search_items("Historical", None, None, None, 10, 0).unwrap().is_empty());
+        assert!(store
+            .search_items("Historical", None, None, None, 10, 0)
+            .unwrap()
+            .is_empty());
         assert!(store.get_search_cache("old-hash", 0).unwrap().is_none());
         assert!(store.get_search_cache("new-hash", 0).unwrap().is_some());
 
         // Deleting feed also cleans FTS5 index
         store.delete_feed(f1.id).unwrap();
-        assert!(store.search_items("Tokio", None, None, None, 10, 0).unwrap().is_empty());
+        assert!(store
+            .search_items("Tokio", None, None, None, 10, 0)
+            .unwrap()
+            .is_empty());
     }
 }

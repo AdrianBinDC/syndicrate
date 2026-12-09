@@ -192,11 +192,7 @@ impl Telemetry {
             0.0
         };
 
-        let providers = self
-            .providers
-            .lock()
-            .map(|m| m.clone())
-            .unwrap_or_default();
+        let providers = self.providers.lock().map(|m| m.clone()).unwrap_or_default();
 
         let tools = self
             .tools

@@ -11,10 +11,12 @@ updates:
       semver-minor-days: 7
       semver-major-days: 14
     groups:
-      cargo-minor-and-patch:
+      cargo-patch:
+        update-types:
+          - patch
+      cargo-minor:
         update-types:
           - minor
-          - patch
 
   - package-ecosystem: docker
     directory: /
@@ -24,10 +26,12 @@ updates:
     cooldown:
       default-days: 7
     groups:
-      docker-minor-and-patch:
+      docker-patch:
+        update-types:
+          - patch
+      docker-minor:
         update-types:
           - minor
-          - patch
 
   - package-ecosystem: github-actions
     directory: /
@@ -37,7 +41,9 @@ updates:
     cooldown:
       default-days: 7
     groups:
-      github-actions-minor-and-patch:
+      github-actions-patch:
+        update-types:
+          - patch
+      github-actions-minor:
         update-types:
           - minor
-          - patch
