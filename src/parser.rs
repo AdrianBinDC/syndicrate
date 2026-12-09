@@ -82,9 +82,11 @@ pub fn parse_feed(bytes: &[u8]) -> Result<ParsedFeed> {
         let (audio_url, audio_mime, mut duration_secs) = extract_audio(&entry.media);
         if audio_url.is_some() {
             has_audio = true;
-            if duration_secs.is_none() {
-                duration_secs = fallback_durations.get(idx).copied().flatten();
-            }
+            duration_secs = fallback_durations
+                .get(idx)
+                .copied()
+                .flatten()
+                .or(duration_secs);
         }
 
         let guid = if !entry.id.trim().is_empty() {
@@ -173,8 +175,11 @@ fn extract_audio(
     (None, None, None)
 }
 
-/// Workaround for `feed-rs` 3.x dropping `<itunes:duration>` when an RSS `<item>` lacks
-/// `<itunes:title>` / `<itunes:summary>`: extract `<itunes:duration>` per `<item>` block.
+/// Workaround for `feed-rs` 3.x issues with `<itunes:duration>`:
+/// - drops `<itunes:duration>` when an RSS `<item>` lacks `<itunes:title>` / `<itunes:summary>`
+/// - misparses `MM:SS` values via `parse_npt` (e.g. `16:35` becomes `16` seconds)
+///
+/// Extract `<itunes:duration>` per `<item>` block directly from the raw XML.
 fn extract_itunes_durations_by_item(bytes: &[u8]) -> Vec<Option<u64>> {
     let Ok(text) = std::str::from_utf8(bytes) else {
         return Vec::new();
@@ -196,19 +201,52 @@ fn extract_itunes_durations_by_item(bytes: &[u8]) -> Vec<Option<u64>> {
         let item_end = item_start + rel_end;
         let slice_lower = &lower[item_start..item_end];
         let slice_orig = &text[item_start..item_end];
-        let dur = slice_lower.find("<itunes:duration").and_then(|d_start| {
-            let open_end = slice_lower[d_start..].find('>')? + d_start + 1;
-            let close_start = slice_lower[open_end..].find("</itunes:duration>")? + open_end;
-            parse_itunes_duration(&slice_orig[open_end..close_start])
-        });
+        let dur = extract_itunes_duration_in_item(slice_lower, slice_orig);
         durations.push(dur);
         cursor = item_end + "</item>".len();
     }
     durations
 }
 
+fn extract_itunes_duration_in_item(slice_lower: &str, slice_orig: &str) -> Option<u64> {
+    const OPEN_TAG: &str = "<itunes:duration";
+    const CLOSE_TAG: &str = "</itunes:duration";
+
+    let mut search_from = 0usize;
+    while let Some(rel) = slice_lower[search_from..].find(OPEN_TAG) {
+        let d_start = search_from + rel;
+        let after_name = d_start + OPEN_TAG.len();
+        let next_byte = slice_lower.as_bytes().get(after_name).copied();
+        if !matches!(next_byte, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/')) {
+            search_from = after_name;
+            continue;
+        }
+        let open_gt = slice_lower[after_name..].find('>')? + after_name;
+        if slice_lower[after_name..open_gt].trim_end().ends_with('/') {
+            search_from = open_gt + 1;
+            continue;
+        }
+        let open_end = open_gt + 1;
+        let close_start = slice_lower[open_end..].find(CLOSE_TAG)? + open_end;
+        let close_after = close_start + CLOSE_TAG.len();
+        let close_gt = slice_lower[close_after..].find('>')? + close_after;
+        if !slice_lower[close_after..close_gt].trim().is_empty() {
+            search_from = close_after;
+            continue;
+        }
+        return parse_itunes_duration(&slice_orig[open_end..close_start]);
+    }
+    None
+}
+
 fn parse_itunes_duration(raw: &str) -> Option<u64> {
-    let trimmed = raw.trim();
+    let mut trimmed = raw.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("<![CDATA[")
+        .and_then(|s| s.strip_suffix("]]>"))
+    {
+        trimmed = inner.trim();
+    }
     if trimmed.is_empty() {
         return None;
     }
@@ -416,5 +454,98 @@ mod tests {
             parse_feed(b"not a valid feed at all"),
             Err(SyndicrateError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn parses_itunes_duration_formats() {
+        let rss = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+          <channel>
+            <title>Duration Test Podcast</title>
+            <link>https://podcast.example.com</link>
+            <item>
+              <guid>ep-mmss</guid>
+              <title>MM:SS Episode</title>
+              <itunes:title>MM:SS Episode</itunes:title>
+              <enclosure url="https://cdn.example.com/mmss.mp3" length="1000" type="audio/mpeg" />
+              <itunes:duration>16:35</itunes:duration>
+            </item>
+            <item>
+              <guid>ep-hhmmss</guid>
+              <title>HH:MM:SS Episode</title>
+              <itunes:title>HH:MM:SS Episode</itunes:title>
+              <enclosure url="https://cdn.example.com/hhmmss.mp3" length="2000" type="audio/mpeg" />
+              <itunes:duration>1:02:03</itunes:duration>
+            </item>
+            <item>
+              <guid>ep-secs</guid>
+              <title>Seconds Episode</title>
+              <itunes:title>Seconds Episode</itunes:title>
+              <enclosure url="https://cdn.example.com/secs.mp3" length="3000" type="audio/mpeg" />
+              <itunes:duration>1845</itunes:duration>
+            </item>
+            <item>
+              <guid>ep-submin</guid>
+              <title>Sub-minute Episode</title>
+              <itunes:title>Sub-minute Episode</itunes:title>
+              <enclosure url="https://cdn.example.com/submin.mp3" length="4000" type="audio/mpeg" />
+              <itunes:duration>00:45</itunes:duration>
+            </item>
+          </channel>
+        </rss>"#;
+
+        let parsed = parse_feed(rss.as_bytes()).unwrap();
+        assert_eq!(parsed.feed_type, "podcast");
+        assert_eq!(parsed.items.len(), 4);
+        assert_eq!(parsed.items[0].duration_secs, Some(995));
+        assert_eq!(parsed.items[1].duration_secs, Some(3723));
+        assert_eq!(parsed.items[2].duration_secs, Some(1845));
+        assert_eq!(parsed.items[3].duration_secs, Some(45));
+    }
+
+    #[test]
+    fn parses_itunes_duration_edge_cases() {
+        let rss = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+          <channel>
+            <title>Edge Case Podcast</title>
+            <link>https://podcast.example.com</link>
+            <item>
+              <guid>ep-ws</guid>
+              <title>Whitespace Around Value</title>
+              <itunes:summary>With itunes metadata</itunes:summary>
+              <enclosure url="https://cdn.example.com/ws.mp3" length="1000" type="audio/mpeg" />
+              <itunes:duration>
+                16:35
+              </itunes:duration>
+            </item>
+            <item>
+              <guid>ep-missing</guid>
+              <title>Missing Duration</title>
+              <enclosure url="https://cdn.example.com/missing.mp3" length="2000" type="audio/mpeg" />
+            </item>
+            <item>
+              <guid>ep-attr-cdata</guid>
+              <title>Attribute and CDATA</title>
+              <itunes:summary>With attributes and CDATA</itunes:summary>
+              <enclosure url="https://cdn.example.com/cdata.mp3" length="3000" type="audio/mpeg" />
+              <itunes:duration type="npt"><![CDATA[ 02:15 ]]></itunes:duration>
+            </item>
+            <item>
+              <guid>ep-self-closing</guid>
+              <title>Self-closing Empty Duration</title>
+              <enclosure url="https://cdn.example.com/empty.mp3" length="4000" type="audio/mpeg" />
+              <itunes:duration />
+            </item>
+          </channel>
+        </rss>"#;
+
+        let parsed = parse_feed(rss.as_bytes()).unwrap();
+        assert_eq!(parsed.feed_type, "podcast");
+        assert_eq!(parsed.items.len(), 4);
+        assert_eq!(parsed.items[0].duration_secs, Some(995));
+        assert_eq!(parsed.items[1].duration_secs, None);
+        assert_eq!(parsed.items[2].duration_secs, Some(135));
+        assert_eq!(parsed.items[3].duration_secs, None);
     }
 }
