@@ -8,7 +8,7 @@ Index of architecture, repository layout, and upstream API references for `syndi
 |---|---|
 | `src/main.rs` | CLI entry point (`--http` Streamable HTTP or `--stdio`), config loading, background cache sweeper, optional OTLP exporter |
 | `src/http.rs` | Axum Streamable HTTP server (`/mcp`, `/health`) with graceful `SIGTERM`/`SIGINT` shutdown |
-| `src/server.rs` | MCP `ServerHandler`, tool router (11 tools), MCP resources (`rss://feeds`, `rss://stats`, `rss://feeds/{id}/items`), and `serverInfo` |
+| `src/server.rs` | MCP `ServerHandler`, tool router (12 tools), MCP resources (`rss://feeds`, `rss://stats`, `rss://feeds/{id}/items`), and `serverInfo` |
 | `src/service.rs` | Core orchestration: subscription lifecycle, freshness TTL caching, PodcastIndex-first refresh with direct-RSS fallback, digests, and search |
 | `src/store.rs` | SQLite persistence (WAL mode), FTS5 full-text index + triggers, search cache, retention eviction, and idempotent schema migrations |
 | `src/parser.rs` | RSS / Atom / JSON Feed normalization (`feed-rs`), `MM:SS` `<itunes:duration>` parsing, safe HTML stripping, and single-pass HTML entity decoding |
@@ -21,6 +21,8 @@ Index of architecture, repository layout, and upstream API references for `syndi
 | `src/clients/feed.rs` | Direct HTTP feed fetcher (`reqwest`, rustls, response size cap, conditional `ETag`/`Last-Modified`, SSRF checks on redirects) |
 | `tests/integration_tests.rs` | Core end-to-end mocked tests (`wiremock` + in-memory SQLite, zero live network calls) |
 | `tests/podcastindex_tests.rs` | Mocked PodcastIndex feed/episode lookup, Podcasting 2.0 metadata, and fallback tests |
+| `tests/search_fallback_tests.rs` | Mocked PodcastIndex + Apple sparse-search supplement and deduplication tests |
+| `tests/preview_feed_tests.rs` | Mocked read-only `preview_feed` tests (PodcastIndex, direct RSS/JSON fallback, SSRF, MCP wire schema) |
 
 ## Architecture (UML)
 
@@ -52,7 +54,7 @@ classDiagram
 
     McpClient --> HttpTransport : JSON-RPC /mcp
     HttpTransport --> SyndicrateServer : rmcp Service
-    SyndicrateServer --> SyndicrateService : 11 tools + 3 resources
+    SyndicrateServer --> SyndicrateService : 12 tools + 3 resources
     SyndicrateService --> Store : feeds, items, FTS5, search_cache
     SyndicrateService --> Telemetry : zero-PII counters & latencies
     SyndicrateService --> PodcastDirectory

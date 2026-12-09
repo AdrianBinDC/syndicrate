@@ -4,7 +4,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tracing::{debug, info, warn};
 
-use crate::clients::{FeedFetchOutcome, FeedFetcher, PodcastDirectory, PodcastSearchResponse};
+use crate::clients::{
+    FeedFetchOutcome, FeedFetcher, PodcastDirectory, PodcastPerson, PodcastSearchResponse,
+    PodcastTranscript,
+};
 use crate::config::Config;
 use crate::error::{Result, SyndicrateError};
 use crate::parser::parse_feed;
@@ -24,6 +27,54 @@ pub fn system_clock() -> Clock {
             .unwrap_or_default()
             .as_secs() as i64
     })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewItem {
+    pub guid: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub author: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub published_at: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub audio_mime: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapters_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub transcripts: Vec<PodcastTranscript>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub persons: Vec<PodcastPerson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub season: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub episode_number: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewFeedResponse {
+    pub url: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub site_url: Option<String>,
+    pub feed_type: String,
+    pub provider: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub podcastindex_id: Option<u64>,
+    pub total_items: usize,
+    pub items: Vec<PreviewItem>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,6 +273,156 @@ impl SyndicrateService {
             info!(feed_id, "feed deleted");
         }
         Ok(deleted)
+    }
+
+    /// Preview an RSS, Atom, JSON Feed, or podcast URL without creating a subscription
+    /// or persisting anything to SQLite. Uses PodcastIndex when indexed and falls back
+    /// automatically to direct HTTP fetch + feed parsing.
+    pub async fn preview_feed(
+        &self,
+        url: &str,
+        limit: usize,
+        since: Option<i64>,
+        include_content: bool,
+    ) -> Result<PreviewFeedResponse> {
+        let validated_url = self.validate_url_with_telemetry(url)?;
+        let capped_limit = limit.clamp(1, 50);
+        self.telemetry.record_network_fetch();
+
+        if self.directory.supports_episode_lookup() {
+            match self.directory.lookup_feed_by_url(&validated_url).await {
+                Ok(Some(meta)) => {
+                    match self
+                        .directory
+                        .fetch_episodes_by_feed_id(meta.podcastindex_id, since, 100)
+                        .await
+                    {
+                        Ok(episodes) => {
+                            let mut items: Vec<PreviewItem> = episodes
+                                .into_iter()
+                                .filter(|ep| {
+                                    since.is_none_or(|s| ep.published_at.is_some_and(|p| p >= s))
+                                })
+                                .map(|ep| PreviewItem {
+                                    guid: ep.guid,
+                                    title: ep.title,
+                                    link: ep.link,
+                                    author: ep.author,
+                                    summary: ep.summary,
+                                    content_text: if include_content {
+                                        ep.content_text
+                                    } else {
+                                        None
+                                    },
+                                    published_at: ep.published_at,
+                                    audio_url: ep.audio_url,
+                                    audio_mime: ep.audio_mime,
+                                    duration_secs: ep.duration_secs,
+                                    chapters_url: ep.chapters_url,
+                                    transcripts: ep.transcripts,
+                                    persons: ep.persons,
+                                    season: ep.season,
+                                    episode_number: ep.episode_number,
+                                })
+                                .collect();
+                            items.sort_by_key(|a| std::cmp::Reverse(a.published_at));
+                            let total_items = items.len();
+                            items.truncate(capped_limit);
+                            return Ok(PreviewFeedResponse {
+                                title: meta.title.unwrap_or_else(|| validated_url.clone()),
+                                url: validated_url,
+                                description: meta.description,
+                                site_url: meta.site_url,
+                                feed_type: "podcast".to_string(),
+                                provider: "podcastindex".to_string(),
+                                podcastindex_id: Some(meta.podcastindex_id),
+                                total_items,
+                                items,
+                            });
+                        }
+                        Err(err) => {
+                            warn!(
+                                podcastindex_id = meta.podcastindex_id,
+                                error = %err,
+                                "podcastindex preview episode fetch failed; falling back to direct fetch"
+                            );
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    warn!(
+                        error = %err,
+                        "podcastindex preview lookup failed; falling back to direct fetch"
+                    );
+                }
+            }
+        }
+
+        self.telemetry.record_provider_call("direct");
+        let outcome = match self.fetcher.fetch(&validated_url, None, None).await {
+            Ok(outcome) => outcome,
+            Err(err @ SyndicrateError::UnsafeUrl(_)) => {
+                self.telemetry.record_ssrf_block();
+                return Err(err);
+            }
+            Err(err) => {
+                self.telemetry.record_network_error();
+                return Err(err);
+            }
+        };
+
+        let FeedFetchOutcome::Fetched {
+            body, final_url, ..
+        } = outcome
+        else {
+            return Err(SyndicrateError::Network(
+                "unexpected 304 Not Modified on unconditional preview fetch".into(),
+            ));
+        };
+
+        let parsed = parse_feed(&body)?;
+        let mut items: Vec<PreviewItem> = parsed
+            .items
+            .into_iter()
+            .filter(|it| since.is_none_or(|s| it.published_at.is_some_and(|p| p >= s)))
+            .map(|it| PreviewItem {
+                guid: it.guid,
+                title: it.title,
+                link: it.link,
+                author: it.author,
+                summary: it.summary,
+                content_text: if include_content {
+                    it.content_text
+                } else {
+                    None
+                },
+                published_at: it.published_at,
+                audio_url: it.audio_url,
+                audio_mime: it.audio_mime,
+                duration_secs: it.duration_secs,
+                chapters_url: it.chapters_url,
+                transcripts: it.transcripts,
+                persons: it.persons,
+                season: it.season,
+                episode_number: it.episode_number,
+            })
+            .collect();
+        items.sort_by_key(|a| std::cmp::Reverse(a.published_at));
+        let total_items = items.len();
+        items.truncate(capped_limit);
+
+        Ok(PreviewFeedResponse {
+            title: parsed.title.unwrap_or_else(|| final_url.clone()),
+            url: final_url,
+            description: parsed.description,
+            site_url: parsed.site_url,
+            feed_type: parsed.feed_type,
+            provider: "direct".to_string(),
+            podcastindex_id: None,
+            total_items,
+            items,
+        })
     }
 
     /// Read paginated items for a feed, preferring cache within freshness TTL and using ETag/304 on refresh.
