@@ -3,6 +3,7 @@ globs:
 ignores:
   - "**/node_modules/**"
   - "**/target/**"
+  - "shakedown/**"
 config:
   default: true
   MD013: false
