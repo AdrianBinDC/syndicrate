@@ -8,6 +8,8 @@ use serde::{Deserialize, Serialize};
 use crate::clients::{PodcastPerson, PodcastTranscript};
 use crate::error::{Result, SyndicrateError};
 
+const CACHE_TOUCH_INTERVAL_SECS: i64 = 6 * 3_600;
+
 const SCHEMA: &str = r#"
 PRAGMA foreign_keys = ON;
 PRAGMA recursive_triggers = ON;
@@ -81,7 +83,12 @@ CREATE TRIGGER IF NOT EXISTS items_ad AFTER DELETE ON items BEGIN
     VALUES ('delete', old.id, old.title, COALESCE(old.summary, ''), COALESCE(old.content_text, ''), COALESCE(old.author, ''));
 END;
 
-CREATE TRIGGER IF NOT EXISTS items_au AFTER UPDATE ON items BEGIN
+CREATE TRIGGER IF NOT EXISTS items_au AFTER UPDATE ON items
+WHEN old.title IS NOT new.title
+  OR old.summary IS NOT new.summary
+  OR old.content_text IS NOT new.content_text
+  OR old.author IS NOT new.author
+BEGIN
     INSERT INTO items_fts(items_fts, rowid, title, summary, content_text, author)
     VALUES ('delete', old.id, old.title, COALESCE(old.summary, ''), COALESCE(old.content_text, ''), COALESCE(old.author, ''));
     INSERT INTO items_fts(rowid, title, summary, content_text, author)
@@ -270,6 +277,22 @@ impl Store {
         ensure_column(conn, "items", "persons_json", "TEXT")?;
         ensure_column(conn, "items", "season", "INTEGER")?;
         ensure_column(conn, "items", "episode_number", "INTEGER")?;
+        // Upgrade legacy unconditional `items_au` trigger so FTS5 only
+        // re-indexes when indexed text columns actually change.
+        conn.execute_batch(
+            "DROP TRIGGER IF EXISTS items_au;
+             CREATE TRIGGER items_au AFTER UPDATE ON items
+             WHEN old.title IS NOT new.title
+               OR old.summary IS NOT new.summary
+               OR old.content_text IS NOT new.content_text
+               OR old.author IS NOT new.author
+             BEGIN
+                 INSERT INTO items_fts(items_fts, rowid, title, summary, content_text, author)
+                 VALUES ('delete', old.id, old.title, COALESCE(old.summary, ''), COALESCE(old.content_text, ''), COALESCE(old.author, ''));
+                 INSERT INTO items_fts(rowid, title, summary, content_text, author)
+                 VALUES (new.id, new.title, COALESCE(new.summary, ''), COALESCE(new.content_text, ''), COALESCE(new.author, ''));
+             END;",
+        )?;
         Ok(())
     }
 
@@ -560,7 +583,22 @@ impl Store {
                     persons_json = COALESCE(excluded.persons_json, items.persons_json),
                     season = COALESCE(excluded.season, items.season),
                     episode_number = COALESCE(excluded.episode_number, items.episode_number),
-                    cached_at = excluded.cached_at",
+                    cached_at = excluded.cached_at
+                WHERE items.title IS NOT excluded.title
+                   OR items.link IS NOT excluded.link
+                   OR items.author IS NOT excluded.author
+                   OR items.summary IS NOT excluded.summary
+                   OR items.content_text IS NOT excluded.content_text
+                   OR COALESCE(excluded.published_at, items.published_at) IS NOT items.published_at
+                   OR items.audio_url IS NOT excluded.audio_url
+                   OR items.audio_mime IS NOT excluded.audio_mime
+                   OR items.duration_secs IS NOT excluded.duration_secs
+                   OR COALESCE(excluded.chapters_url, items.chapters_url) IS NOT items.chapters_url
+                   OR COALESCE(excluded.transcripts_json, items.transcripts_json) IS NOT items.transcripts_json
+                   OR COALESCE(excluded.persons_json, items.persons_json) IS NOT items.persons_json
+                   OR COALESCE(excluded.season, items.season) IS NOT items.season
+                   OR COALESCE(excluded.episode_number, items.episode_number) IS NOT items.episode_number
+                   OR (excluded.cached_at - items.cached_at) >= ?18",
             )?;
             for item in items {
                 let transcripts_json = if item.transcripts.is_empty() {
@@ -590,7 +628,8 @@ impl Store {
                     persons_json,
                     item.season.map(|s| s as i64),
                     item.episode_number.map(|e| e as i64),
-                    now
+                    now,
+                    CACHE_TOUCH_INTERVAL_SECS
                 ])?;
                 count += 1;
             }
@@ -1444,5 +1483,144 @@ mod tests {
             .unwrap();
         assert_eq!(operator_hits.len(), 1);
         assert_eq!(operator_hits[0].item.guid, "literal-or");
+    }
+
+    #[test]
+    fn upsert_items_skips_unchanged_rows_and_fts5_reindex() {
+        let store = Store::open_in_memory().unwrap();
+        let feed = store
+            .create_feed(
+                CreateFeedInput {
+                    url: "https://example.com/feed.xml".into(),
+                    title: "Example Feed".into(),
+                    description: None,
+                    site_url: None,
+                    feed_type: "rss".into(),
+                    tags: vec![],
+                    freshness_ttl_secs: None,
+                },
+                10_000,
+            )
+            .unwrap();
+
+        let mut items: Vec<NewItem> = (0..25)
+            .map(|i| NewItem {
+                guid: format!("guid-{i}"),
+                title: format!("OriginalTitle{i} Episode"),
+                link: Some(format!("https://example.com/items/{i}")),
+                author: Some(format!("Author {i}")),
+                summary: Some(format!("OriginalSummary{i} details")),
+                content_text: Some(format!("Full body {i}")),
+                published_at: Some(10_000 - i as i64),
+                ..Default::default()
+            })
+            .collect();
+
+        store.upsert_items(feed.id, &items, 10_000).unwrap();
+
+        // Re-upsert identical items inside the 6h touch window: 0 SQLite row changes.
+        let before_in_window = store.conn.total_changes();
+        store.upsert_items(feed.id, &items, 11_800).unwrap();
+        let delta_in_window = store.conn.total_changes() - before_in_window;
+        assert_eq!(delta_in_window, 0);
+
+        // Re-upsert identical items past the 6h touch window: only the 25 `items` rows
+        // update `cached_at`; zero FTS5 delete/insert trigger writes occur.
+        let before_past_window = store.conn.total_changes();
+        store
+            .upsert_items(feed.id, &items, 10_000 + 25_000)
+            .unwrap();
+        let delta_past_window = store.conn.total_changes() - before_past_window;
+        assert_eq!(delta_past_window, 25);
+
+        store
+            .conn
+            .execute_batch("INSERT INTO items_fts(items_fts) VALUES('integrity-check')")
+            .unwrap();
+
+        // Modify title on item 0 and summary on item 1 and re-upsert.
+        items[0].title = "UpdatedTitleZero Episode".into();
+        items[1].summary = Some("UpdatedSummaryOne details".into());
+        store
+            .upsert_items(feed.id, &items, 10_000 + 25_100)
+            .unwrap();
+
+        assert_eq!(
+            store
+                .search_items("UpdatedTitleZero", None, None, None, None, 10, 0)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(store
+            .search_items("OriginalTitle0", None, None, None, None, 10, 0)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store
+                .search_items("UpdatedSummaryOne", None, None, None, None, 10, 0)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(store
+            .search_items("OriginalSummary1", None, None, None, None, 10, 0)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn migrate_upgrades_legacy_unconditional_items_au_trigger() {
+        let temp_file = tempfile::NamedTempFile::new().unwrap();
+        let path = temp_file.path();
+
+        {
+            let conn = Connection::open(path).unwrap();
+            let legacy_schema = SCHEMA.replace(
+                "CREATE TRIGGER IF NOT EXISTS items_au AFTER UPDATE ON items\n\
+                 WHEN old.title IS NOT new.title\n\
+                   OR old.summary IS NOT new.summary\n\
+                   OR old.content_text IS NOT new.content_text\n\
+                   OR old.author IS NOT new.author\n\
+                 BEGIN",
+                "CREATE TRIGGER IF NOT EXISTS items_au AFTER UPDATE ON items BEGIN",
+            );
+            conn.execute_batch(&legacy_schema).unwrap();
+            conn.execute(
+                "INSERT INTO feeds (url, title, feed_type, created_at, updated_at)
+                 VALUES ('https://example.com/feed.xml', 'Feed', 'rss', 1000, 1000)",
+                [],
+            )
+            .unwrap();
+            let feed_id = conn.last_insert_rowid();
+            conn.execute(
+                "INSERT INTO items (feed_id, guid, title, summary, cached_at)
+                 VALUES (?1, 'g1', 'Legacy Title', 'Legacy Summary', 1000)",
+                params![feed_id],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(path).unwrap();
+        let trigger_sql: String = store
+            .conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'items_au'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            trigger_sql.contains("WHEN"),
+            "expected upgraded items_au trigger to have WHEN guard, got: {trigger_sql}"
+        );
+
+        let before = store.conn.total_changes();
+        store
+            .conn
+            .execute("UPDATE items SET cached_at = 2000 WHERE guid = 'g1'", [])
+            .unwrap();
+        let delta = store.conn.total_changes() - before;
+        assert_eq!(delta, 1);
     }
 }
