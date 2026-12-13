@@ -152,6 +152,9 @@ pub struct DigestArgs {
     /// Refresh stale feeds (past freshness TTL) before building the digest (default: true).
     #[serde(default = "default_true")]
     pub refresh_stale: bool,
+    /// When true (with refresh_stale=true), return cached digest items immediately and refresh stale feeds asynchronously in the background (stale-while-revalidate; default: false).
+    #[serde(default)]
+    pub background_refresh: bool,
     /// Include item `summary` text on returned items (default: true). Set to false for compact headline/link/timestamp listings.
     #[serde(default = "default_true")]
     pub include_summary: bool,
@@ -705,7 +708,7 @@ impl SyndicrateServer {
     #[tool(
         name = "get_digest",
         title = "Get Feed Digest",
-        description = "Build a chronological digest of recent articles and podcast episodes across all feeds or a specific tag (default window: last 7d). Includes RFC3339 published_at_iso timestamps, caps item summaries at 280 chars by default (override via summary_max_chars or set to 0 for full stored summary), and omits full content_text by default for compact payloads; set include_content=true to include it or include_summary=false for headline-only scans.",
+        description = "Build a chronological digest of recent articles and podcast episodes across all feeds or a specific tag (default window: last 7d). Includes RFC3339 published_at_iso timestamps, caps item summaries at 280 chars by default (override via summary_max_chars or set to 0 for full stored summary), and omits full content_text by default for compact payloads; set include_content=true to include it, include_summary=false for headline-only scans, or background_refresh=true for instant stale-while-revalidate responses.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -746,13 +749,14 @@ impl SyndicrateServer {
 
             let digest_result = tokio::select! {
                 _ = ct.cancelled() => Err(SyndicrateError::Cancelled),
-                res = self.service.get_digest_with_progress(
+                res = self.service.get_digest_with_options(
                     args.tag.as_deref(),
                     since,
                     until,
                     args.limit,
                     args.offset,
                     args.refresh_stale,
+                    args.background_refresh,
                     tx.clone(),
                 ) => res,
             };

@@ -2451,3 +2451,105 @@ async fn get_digest_truncates_long_summaries_by_default_while_preserving_full_st
     drop(client);
     let _ = server_handle.await;
 }
+
+#[tokio::test]
+async fn get_digest_background_refresh_returns_immediately_and_populates_cache() {
+    use rmcp::ServiceExt as RmcpServiceExt;
+
+    let feed_server = MockServer::start().await;
+    let today = chrono::Utc::now().format("%Y-%m-%dT12:00:00Z").to_string();
+    let feed_json = json!({
+        "version": "https://jsonfeed.org/version/1.1",
+        "title": "Slow SWR Feed",
+        "items": [{
+            "id": "swr-item-1",
+            "title": "Background Refreshed Story",
+            "date_published": today,
+        }]
+    });
+
+    Mock::given(method("GET"))
+        .and(path("/swr-feed.json"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(feed_json)
+                .set_delay(Duration::from_millis(450)),
+        )
+        .expect(1)
+        .mount(&feed_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(chrono::Utc::now().timestamp()));
+    let (service, _tel) = build_test_service(None, feed_server.uri(), false, 1024 * 1024, clock);
+    service
+        .create_feed(
+            format!("{}/swr-feed.json", feed_server.uri()),
+            Some("Slow SWR Feed".to_string()),
+            vec!["swr".into()],
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+
+    let server = SyndicrateServer::new(service);
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server_handle = tokio::spawn(async move {
+        let running = server.serve(server_io).await.unwrap();
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.unwrap();
+
+    let swr_args = json!({ "background_refresh": true })
+        .as_object()
+        .cloned()
+        .unwrap();
+    let start = std::time::Instant::now();
+    let immediate = extract_tool_json(
+        &client
+            .call_tool(CallToolRequestParams::new("get_digest").with_arguments(swr_args))
+            .await
+            .unwrap(),
+    );
+    let elapsed = start.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(250),
+        "expected background_refresh=true to return in <250ms, took {elapsed:?}"
+    );
+    assert_eq!(immediate["stale_feeds_queued"], 1);
+    assert_eq!(immediate["feeds_refreshed"], 0);
+    assert_eq!(immediate["items"].as_array().unwrap().len(), 0);
+
+    let cached_args = json!({ "refresh_stale": false })
+        .as_object()
+        .cloned()
+        .unwrap();
+    let mut populated = false;
+    let poll_start = std::time::Instant::now();
+    while poll_start.elapsed() < Duration::from_secs(2) {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let cached = extract_tool_json(
+            &client
+                .call_tool(
+                    CallToolRequestParams::new("get_digest").with_arguments(cached_args.clone()),
+                )
+                .await
+                .unwrap(),
+        );
+        let items = cached["items"].as_array().unwrap();
+        if !items.is_empty() {
+            assert_eq!(items.len(), 1);
+            assert_eq!(items[0]["item"]["title"], "Background Refreshed Story");
+            populated = true;
+            break;
+        }
+    }
+    assert!(
+        populated,
+        "expected background refresh to populate cache within 2s"
+    );
+
+    drop(client);
+    let _ = server_handle.await;
+}
