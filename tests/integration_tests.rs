@@ -1521,3 +1521,92 @@ async fn get_digest_refreshes_stale_feeds_concurrently() {
         "expected concurrent refresh (<800ms for 4x250ms feeds), took {elapsed:?}"
     );
 }
+
+#[tokio::test]
+async fn mcp_tools_have_correct_annotations() {
+    let clock = Arc::new(AtomicI64::new(1_796_700_000));
+    let (service, _tel) = build_test_service(
+        None,
+        "http://127.0.0.1:1".to_string(),
+        false,
+        1024 * 1024,
+        clock,
+    );
+
+    use rmcp::ServiceExt as RmcpServiceExt;
+    let server = SyndicrateServer::new(service);
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server_handle = tokio::spawn(async move {
+        let running = server.serve(server_io).await.unwrap();
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.unwrap();
+
+    let tools = client.list_all_tools().await.unwrap();
+
+    // Annotation matrix from issue #44
+    let expected = [
+        ("list_feeds", true, false, true, false),
+        ("get_feed", true, false, true, false),
+        ("search_items", true, false, true, false),
+        ("get_stats", true, false, true, false),
+        ("preview_feed", true, false, true, true),
+        ("search_podcasts", true, false, true, true),
+        ("read_feed", true, false, true, true),
+        ("get_digest", true, false, true, true),
+        ("create_feed", false, false, false, true),
+        ("update_feed", false, false, true, false),
+        ("delete_feed", false, true, true, false),
+        ("purge_cache", false, true, true, false),
+    ];
+
+    let actual_names: std::collections::BTreeSet<&str> =
+        tools.iter().map(|t| t.name.as_ref()).collect();
+    let expected_names: std::collections::BTreeSet<&str> =
+        expected.iter().map(|(name, ..)| *name).collect();
+    assert_eq!(
+        actual_names, expected_names,
+        "MCP tool list drifted from annotation matrix; update expected annotations for added/removed tools"
+    );
+    assert_eq!(
+        tools.len(),
+        expected.len(),
+        "duplicate tool names or mismatched tool count"
+    );
+
+    for (name, read_only, destructive, idempotent, open_world) in expected {
+        let tool = tools
+            .iter()
+            .find(|t| t.name.as_ref() == name)
+            .unwrap_or_else(|| panic!("missing tool {name}"));
+
+        let annotations = tool
+            .annotations
+            .as_ref()
+            .unwrap_or_else(|| panic!("tool {name} missing annotations"));
+
+        assert_eq!(
+            annotations.read_only_hint,
+            Some(read_only),
+            "tool {name} read_only_hint mismatch"
+        );
+        assert_eq!(
+            annotations.destructive_hint,
+            Some(destructive),
+            "tool {name} destructive_hint mismatch"
+        );
+        assert_eq!(
+            annotations.idempotent_hint,
+            Some(idempotent),
+            "tool {name} idempotent_hint mismatch"
+        );
+        assert_eq!(
+            annotations.open_world_hint,
+            Some(open_world),
+            "tool {name} open_world_hint mismatch"
+        );
+    }
+
+    let _ = client.cancel().await;
+    let _ = server_handle.await;
+}
