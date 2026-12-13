@@ -38,7 +38,7 @@ syndicrate is a privacy-preserving RSS, Atom, JSON Feed, and podcast MCP server.
 - Use `search_podcasts` to discover podcast feeds (PodcastIndex primary with automatic Apple fallback), `preview_feed` to inspect latest items/liveness without subscribing, and `create_feed` to subscribe.
 - Use `create_feed`, `list_feeds`, `get_feed`, `update_feed`, and `delete_feed` to manage subscriptions and tags.
 - Use `read_feed` to browse paginated items for a single feed (cache-first with ETag/304 conditional refresh).
-- Use `get_digest` for recent updates across all feeds or by tag, and `search_items` for full-text search over cached articles and episodes.
+- Use `get_digest` for recent updates across all feeds or by tag, and `search_items` for full-text search over cached articles and episodes. `read_feed`, `get_digest`, and `search_items` return `total` and `has_more` for pagination via `offset`.
 - Items include RFC3339 UTC `published_at_iso` alongside `published_at`; `since`/`until` accept RFC3339 (with timezone offsets), `YYYY-MM-DD`, Unix seconds, or relative windows (`24h`/`7d`). Set `include_summary=false` for compact headline/link/timestamp listings, and `include_content=true` when full body text is needed.
 - Use `purge_cache` for cache maintenance and `get_stats` (or `rss://stats`) for privacy-scrubbed aggregate telemetry.
 - Use `load_skill` (omit arguments to list, or pass a skill name or `skill://` URI to read) to load workflow guides for feed management, digests, search, and podcast discovery.";
@@ -357,6 +357,8 @@ pub struct DeleteFeedResponse {
 #[derive(Debug, Clone, Serialize, JsonSchema)]
 pub struct SearchItemsResponse {
     pub count: usize,
+    pub total: usize,
+    pub has_more: bool,
     pub items: Vec<DigestItem>,
 }
 
@@ -662,7 +664,7 @@ impl SyndicrateServer {
     #[tool(
         name = "read_feed",
         title = "Read Feed Items",
-        description = "Read paginated items/episodes from a subscribed feed. Prefers local SQLite cache within freshness TTL, uses conditional ETag/Last-Modified (304) when refreshing, includes RFC3339 published_at_iso timestamps, and omits full content_text by default; set include_content=true to include it or include_summary=false for headline-only output.",
+        description = "Read paginated items/episodes from a subscribed feed. Returns `total` and `has_more` for pagination via `offset`. Prefers local SQLite cache within freshness TTL, uses conditional ETag/Last-Modified (304) when refreshing, includes RFC3339 published_at_iso timestamps, and omits full content_text by default; set include_content=true to include it or include_summary=false for headline-only output.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -708,7 +710,7 @@ impl SyndicrateServer {
     #[tool(
         name = "get_digest",
         title = "Get Feed Digest",
-        description = "Build a chronological digest of recent articles and podcast episodes across all feeds or a specific tag (default window: last 7d). Includes RFC3339 published_at_iso timestamps, caps item summaries at 280 chars by default (override via summary_max_chars or set to 0 for full stored summary), and omits full content_text by default for compact payloads; set include_content=true to include it, include_summary=false for headline-only scans, or background_refresh=true for instant stale-while-revalidate responses.",
+        description = "Build a chronological digest of recent articles and podcast episodes across all feeds or a specific tag (default window: last 7d). Returns `total` and `has_more` to signal when more matching items remain via `offset`. Includes RFC3339 published_at_iso timestamps, caps item summaries at 280 chars by default (override via summary_max_chars or set to 0 for full stored summary), and omits full content_text by default for compact payloads; set include_content=true to include it, include_summary=false for headline-only scans, or background_refresh=true for instant stale-while-revalidate responses.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -791,7 +793,7 @@ impl SyndicrateServer {
     #[tool(
         name = "search_items",
         title = "Search Cached Items",
-        description = "Full-text search (SQLite FTS5) across cached articles and podcast episodes, optionally filtered by feed_id, tag, or since/until timestamps. Includes RFC3339 published_at_iso timestamps and always searches full content_text while omitting it from returned items by default; set include_content=true to include it or include_summary=false for headline-only output.",
+        description = "Full-text search (SQLite FTS5) across cached articles and podcast episodes, optionally filtered by feed_id, tag, or since/until timestamps. Returns `count`, `total`, and `has_more` for pagination via `offset`. Includes RFC3339 published_at_iso timestamps and always searches full content_text while omitting it from returned items by default; set include_content=true to include it or include_summary=false for headline-only output.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -808,9 +810,9 @@ impl SyndicrateServer {
             let since = parse_since(args.since.as_deref(), now)?;
             let until = parse_until(args.until.as_deref(), now)?;
             validate_time_range(since, until)?;
-            let mut items = self
+            let (mut items, total) = self
                 .service
-                .search_items(
+                .search_items_with_total(
                     &args.query,
                     args.feed_id,
                     args.tag.as_deref(),
@@ -820,6 +822,7 @@ impl SyndicrateServer {
                     args.offset,
                 )
                 .await?;
+            let has_more = args.offset.saturating_add(items.len()) < total;
             if !args.include_content || !args.include_summary {
                 for entry in &mut items {
                     if !args.include_content {
@@ -832,6 +835,8 @@ impl SyndicrateServer {
             }
             Ok(SearchItemsResponse {
                 count: items.len(),
+                total,
+                has_more,
                 items,
             })
         })
@@ -1245,7 +1250,9 @@ impl ServerHandler for SyndicrateServer {
                     "Prepare a concise daily briefing of recent articles and podcast episodes. \
                      Call `get_digest` {filter_note} (summaries are capped at 280 chars by default via \
                      `summary_max_chars`, set to `0` for full summaries, or `include_summary=false` for \
-                     headline-only scans). Group key updates by topic or feed, \
+                     headline-only scans). Check `has_more` / `total` in the response and paginate with \
+                     `offset` (setting `refresh_stale=false` on follow-up pages) if more items remain in \
+                     the window. Group key updates by topic or feed, \
                      highlight notable episodes or releases, and use `read_feed` or `search_items` \
                      when you need full item details."
                 );

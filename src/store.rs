@@ -9,6 +9,7 @@ use crate::clients::{PodcastPerson, PodcastTranscript};
 use crate::error::{Result, SyndicrateError};
 
 const CACHE_TOUCH_INTERVAL_SECS: i64 = 6 * 3_600;
+const MAX_PAGE_LIMIT: usize = 200;
 
 const SCHEMA: &str = r#"
 PRAGMA foreign_keys = ON;
@@ -654,7 +655,7 @@ impl Store {
         since: Option<i64>,
         until: Option<i64>,
     ) -> Result<Vec<ItemRecord>> {
-        let limit = limit.min(200) as i64;
+        let limit = limit.min(MAX_PAGE_LIMIT) as i64;
         let offset = offset as i64;
         let since_bound = since.unwrap_or(i64::MIN);
         let until_bound = until.unwrap_or(i64::MAX);
@@ -678,6 +679,44 @@ impl Store {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
+    pub fn count_items(
+        &self,
+        feed_id: i64,
+        since: Option<i64>,
+        until: Option<i64>,
+    ) -> Result<usize> {
+        let since_bound = since.unwrap_or(i64::MIN);
+        let until_bound = until.unwrap_or(i64::MAX);
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*)
+             FROM items
+             WHERE feed_id = ?1
+               AND COALESCE(published_at, cached_at) >= ?2
+               AND COALESCE(published_at, cached_at) <= ?3",
+            params![feed_id, since_bound, until_bound],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    pub fn list_items_with_total(
+        &self,
+        feed_id: i64,
+        limit: usize,
+        offset: usize,
+        since: Option<i64>,
+        until: Option<i64>,
+    ) -> Result<(Vec<ItemRecord>, usize)> {
+        let items = self.list_items(feed_id, limit, offset, since, until)?;
+        let capped_limit = limit.min(MAX_PAGE_LIMIT);
+        let total = if items.len() < capped_limit && (offset == 0 || !items.is_empty()) {
+            offset.saturating_add(items.len())
+        } else {
+            self.count_items(feed_id, since, until)?
+        };
+        Ok((items, total))
+    }
+
     pub fn list_digest(
         &self,
         tag: Option<&str>,
@@ -687,7 +726,7 @@ impl Store {
         offset: usize,
     ) -> Result<Vec<DigestItem>> {
         let normalized_tag = tag.map(normalize_tag).filter(|t| !t.is_empty());
-        let limit = limit.min(200) as i64;
+        let limit = limit.min(MAX_PAGE_LIMIT) as i64;
         let offset = offset as i64;
         let since_bound = since.unwrap_or(i64::MIN);
         let until_bound = until.unwrap_or(i64::MAX);
@@ -734,6 +773,58 @@ impl Store {
         self.hydrate_digest_items(raw)
     }
 
+    pub fn count_digest(
+        &self,
+        tag: Option<&str>,
+        since: Option<i64>,
+        until: Option<i64>,
+    ) -> Result<usize> {
+        let normalized_tag = tag.map(normalize_tag).filter(|t| !t.is_empty());
+        let since_bound = since.unwrap_or(i64::MIN);
+        let until_bound = until.unwrap_or(i64::MAX);
+
+        let count: i64 = if let Some(t) = normalized_tag {
+            self.conn.query_row(
+                "SELECT COUNT(*)
+                 FROM items i
+                 JOIN feed_tags ft ON ft.feed_id = i.feed_id
+                 WHERE ft.tag = ?1
+                   AND COALESCE(i.published_at, i.cached_at) >= ?2
+                   AND COALESCE(i.published_at, i.cached_at) <= ?3",
+                params![t, since_bound, until_bound],
+                |r| r.get(0),
+            )?
+        } else {
+            self.conn.query_row(
+                "SELECT COUNT(*)
+                 FROM items i
+                 WHERE COALESCE(i.published_at, i.cached_at) >= ?1
+                   AND COALESCE(i.published_at, i.cached_at) <= ?2",
+                params![since_bound, until_bound],
+                |r| r.get(0),
+            )?
+        };
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    pub fn list_digest_with_total(
+        &self,
+        tag: Option<&str>,
+        since: Option<i64>,
+        until: Option<i64>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<DigestItem>, usize)> {
+        let items = self.list_digest(tag, since, until, limit, offset)?;
+        let capped_limit = limit.min(MAX_PAGE_LIMIT);
+        let total = if items.len() < capped_limit && (offset == 0 || !items.is_empty()) {
+            offset.saturating_add(items.len())
+        } else {
+            self.count_digest(tag, since, until)?
+        };
+        Ok((items, total))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn search_items(
         &self,
@@ -747,7 +838,7 @@ impl Store {
     ) -> Result<Vec<DigestItem>> {
         let fts_query = sanitize_fts5_query(query)?;
         let normalized_tag = tag.map(normalize_tag).filter(|t| !t.is_empty());
-        let limit = limit.min(200) as i64;
+        let limit = limit.min(MAX_PAGE_LIMIT) as i64;
         let offset = offset as i64;
 
         let raw: Vec<(ItemRecord, String)> = if let Some(t) = normalized_tag {
@@ -797,6 +888,69 @@ impl Store {
         };
 
         self.hydrate_digest_items(raw)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn count_search_items(
+        &self,
+        query: &str,
+        feed_id: Option<i64>,
+        tag: Option<&str>,
+        since: Option<i64>,
+        until: Option<i64>,
+    ) -> Result<usize> {
+        let fts_query = sanitize_fts5_query(query)?;
+        let normalized_tag = tag.map(normalize_tag).filter(|t| !t.is_empty());
+
+        let count: i64 = if let Some(t) = normalized_tag {
+            self.conn.query_row(
+                "SELECT COUNT(*)
+                 FROM items_fts fts
+                 JOIN items i ON i.id = fts.rowid
+                 JOIN feed_tags ft ON ft.feed_id = i.feed_id
+                 WHERE items_fts MATCH ?1
+                   AND ft.tag = ?2
+                   AND (?3 IS NULL OR i.feed_id = ?3)
+                   AND (?4 IS NULL OR COALESCE(i.published_at, i.cached_at) >= ?4)
+                   AND (?5 IS NULL OR COALESCE(i.published_at, i.cached_at) <= ?5)",
+                params![fts_query, t, feed_id, since, until],
+                |r| r.get(0),
+            )?
+        } else {
+            self.conn.query_row(
+                "SELECT COUNT(*)
+                 FROM items_fts fts
+                 JOIN items i ON i.id = fts.rowid
+                 WHERE items_fts MATCH ?1
+                   AND (?2 IS NULL OR i.feed_id = ?2)
+                   AND (?3 IS NULL OR COALESCE(i.published_at, i.cached_at) >= ?3)
+                   AND (?4 IS NULL OR COALESCE(i.published_at, i.cached_at) <= ?4)",
+                params![fts_query, feed_id, since, until],
+                |r| r.get(0),
+            )?
+        };
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_items_with_total(
+        &self,
+        query: &str,
+        feed_id: Option<i64>,
+        tag: Option<&str>,
+        since: Option<i64>,
+        until: Option<i64>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<DigestItem>, usize)> {
+        let items = self.search_items(query, feed_id, tag, since, until, limit, offset)?;
+        let capped_limit = limit.min(MAX_PAGE_LIMIT);
+        let total = if items.len() < capped_limit && (offset == 0 || !items.is_empty()) {
+            offset.saturating_add(items.len())
+        } else {
+            self.count_search_items(query, feed_id, tag, since, until)?
+        };
+        Ok((items, total))
     }
 
     fn hydrate_digest_items(&self, raw: Vec<(ItemRecord, String)>) -> Result<Vec<DigestItem>> {
@@ -1820,5 +1974,186 @@ mod tests {
             .unwrap();
         assert_eq!(f1_bounded.len(), 1);
         assert_eq!(f1_bounded[0].guid, "a-none-1500");
+
+        // 4. count_items and count_digest (untagged and tagged) also avoid table scans
+        let count_items_plan = explain(
+            "SELECT COUNT(*)
+             FROM items
+             WHERE feed_id = ?1
+               AND COALESCE(published_at, cached_at) >= ?2
+               AND COALESCE(published_at, cached_at) <= ?3",
+            &[&f1.id, &i64::MIN, &i64::MAX],
+        );
+        assert!(
+            count_items_plan.contains("idx_items_feed_effective_pub"),
+            "expected count_items to use idx_items_feed_effective_pub, got:\n{count_items_plan}"
+        );
+        assert!(
+            !count_items_plan.contains("SCAN items"),
+            "unexpected table scan in count_items plan:\n{count_items_plan}"
+        );
+
+        let count_untagged_digest_plan = explain(
+            "SELECT COUNT(*)
+             FROM items i
+             WHERE COALESCE(i.published_at, i.cached_at) >= ?1
+               AND COALESCE(i.published_at, i.cached_at) <= ?2",
+            &[&i64::MIN, &i64::MAX],
+        );
+        assert!(
+            count_untagged_digest_plan.contains("idx_items_effective_pub"),
+            "expected untagged count_digest to use idx_items_effective_pub, got:\n{count_untagged_digest_plan}"
+        );
+        assert!(
+            !count_untagged_digest_plan.contains("SCAN i")
+                && !count_untagged_digest_plan.contains("SCAN items"),
+            "unexpected table scan in untagged count_digest plan:\n{count_untagged_digest_plan}"
+        );
+
+        let count_tagged_digest_plan = explain(
+            "SELECT COUNT(*)
+             FROM items i
+             JOIN feed_tags ft ON ft.feed_id = i.feed_id
+             WHERE ft.tag = ?1
+               AND COALESCE(i.published_at, i.cached_at) >= ?2
+               AND COALESCE(i.published_at, i.cached_at) <= ?3",
+            &[&"rust", &i64::MIN, &i64::MAX],
+        );
+        assert!(
+            !count_tagged_digest_plan.contains("SCAN i")
+                && !count_tagged_digest_plan.contains("SCAN items"),
+            "unexpected table scan in tagged count_digest plan:\n{count_tagged_digest_plan}"
+        );
+        assert!(
+            count_tagged_digest_plan.contains("idx_items_feed_effective_pub")
+                || count_tagged_digest_plan.contains("idx_items_effective_pub"),
+            "expected tagged count_digest to use effective_pub index, got:\n{count_tagged_digest_plan}"
+        );
+    }
+
+    #[test]
+    fn with_total_pagination_handles_boundaries_and_filters() {
+        let store = Store::open_in_memory().unwrap();
+        let f1 = store
+            .create_feed(
+                sample_feed("https://a.example/rss", "Feed A", &["rust", "systems"]),
+                100,
+            )
+            .unwrap();
+        let f2 = store
+            .create_feed(
+                sample_feed("https://b.example/rss", "Feed B", &["news"]),
+                100,
+            )
+            .unwrap();
+
+        let f1_items: Vec<NewItem> = (1..=4)
+            .map(|n| NewItem {
+                guid: format!("a-{n}"),
+                title: format!("Rust Alpha {n}"),
+                summary: Some(format!("Async Rust item {n}")),
+                published_at: Some(1_000 + n * 100),
+                ..Default::default()
+            })
+            .collect();
+        store.upsert_items(f1.id, &f1_items, 2_000).unwrap();
+
+        let f2_items: Vec<NewItem> = (1..=2)
+            .map(|n| NewItem {
+                guid: format!("b-{n}"),
+                title: format!("News Beta {n}"),
+                summary: Some(format!("Async news item {n}")),
+                published_at: Some(2_000 + n * 100),
+                ..Default::default()
+            })
+            .collect();
+        store.upsert_items(f2.id, &f2_items, 2_500).unwrap();
+
+        // list_items_with_total across partial, exact, truncated, final, past-end, and limit=0
+        let (items, total) = store
+            .list_items_with_total(f1.id, 10, 0, None, None)
+            .unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(total, 4);
+
+        let (items, total) = store
+            .list_items_with_total(f1.id, 4, 0, None, None)
+            .unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(total, 4);
+
+        let (items, total) = store
+            .list_items_with_total(f1.id, 2, 0, None, None)
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(total, 4);
+
+        let (items, total) = store
+            .list_items_with_total(f1.id, 3, 2, None, None)
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(total, 4);
+
+        let (items, total) = store
+            .list_items_with_total(f1.id, 2, 10, None, None)
+            .unwrap();
+        assert!(items.is_empty());
+        assert_eq!(total, 4);
+
+        let (items, total) = store
+            .list_items_with_total(f1.id, 0, 0, None, None)
+            .unwrap();
+        assert!(items.is_empty());
+        assert_eq!(total, 4);
+
+        // list_digest_with_total untagged, tagged, and time-bounded
+        let (items, total) = store
+            .list_digest_with_total(None, None, None, 4, 0)
+            .unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(total, 6);
+
+        let (items, total) = store
+            .list_digest_with_total(None, None, None, 4, 4)
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(total, 6);
+
+        let (items, total) = store
+            .list_digest_with_total(Some("rust"), Some(1_200), Some(1_400), 2, 0)
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(total, 3);
+
+        let (items, total) = store
+            .list_digest_with_total(Some("rust"), Some(1_200), Some(1_400), 2, 10)
+            .unwrap();
+        assert!(items.is_empty());
+        assert_eq!(total, 3);
+
+        // search_items_with_total untagged and tagged
+        let (items, total) = store
+            .search_items_with_total("Async", None, None, None, None, 4, 0)
+            .unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(total, 6);
+
+        let (items, total) = store
+            .search_items_with_total("Async", None, Some("rust"), None, None, 2, 0)
+            .unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(total, 4);
+
+        let (items, total) = store
+            .search_items_with_total("Async", None, Some("rust"), None, None, 2, 4)
+            .unwrap();
+        assert!(items.is_empty());
+        assert_eq!(total, 4);
+
+        let (items, total) = store
+            .search_items_with_total("Async", Some(f2.id), None, None, None, 0, 0)
+            .unwrap();
+        assert!(items.is_empty());
+        assert_eq!(total, 2);
     }
 }

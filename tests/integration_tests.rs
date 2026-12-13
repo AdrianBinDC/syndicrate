@@ -2553,3 +2553,323 @@ async fn get_digest_background_refresh_returns_immediately_and_populates_cache()
     drop(client);
     let _ = server_handle.await;
 }
+
+#[tokio::test]
+async fn pagination_metadata_total_and_has_more_across_digest_read_and_search() {
+    use rmcp::ServiceExt as RmcpServiceExt;
+
+    let feed_server = MockServer::start().await;
+    let now = chrono::Utc::now();
+    let ts = |mins_ago: i64| (now - chrono::Duration::minutes(mins_ago)).to_rfc3339();
+
+    let feed1_json = json!({
+        "version": "https://jsonfeed.org/version/1.1",
+        "title": "Rust Wire",
+        "items": [
+            { "id": "r1", "title": "Rust Async 1", "summary": "pagination signal 1", "date_published": ts(10) },
+            { "id": "r2", "title": "Rust Async 2", "summary": "pagination signal 2", "date_published": ts(20) },
+            { "id": "r3", "title": "Rust Async 3", "summary": "pagination signal 3", "date_published": ts(30) }
+        ]
+    });
+    let feed2_json = json!({
+        "version": "https://jsonfeed.org/version/1.1",
+        "title": "Systems Wire",
+        "items": [
+            { "id": "s1", "title": "Systems 1", "summary": "pagination signal 4", "date_published": ts(15) },
+            { "id": "s2", "title": "Systems 2", "summary": "pagination signal 5", "date_published": ts(25) }
+        ]
+    });
+
+    Mock::given(method("GET"))
+        .and(path("/rust.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(feed1_json))
+        .mount(&feed_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/systems.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(feed2_json))
+        .mount(&feed_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(now.timestamp()));
+    let (service, _tel) = build_test_service(None, feed_server.uri(), false, 1024 * 1024, clock);
+    let f1 = service
+        .create_feed(
+            format!("{}/rust.json", feed_server.uri()),
+            None,
+            vec!["rust".into()],
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    service
+        .create_feed(
+            format!("{}/systems.json", feed_server.uri()),
+            None,
+            vec!["systems".into()],
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+    let server = SyndicrateServer::new(service);
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server_handle = tokio::spawn(async move {
+        let running = server.serve(server_io).await.unwrap();
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.unwrap();
+
+    // 1. outputSchema for get_digest, read_feed, and search_items exposes total and has_more
+    let tools = client.list_tools(None).await.unwrap().tools;
+    for tool_name in ["get_digest", "read_feed", "search_items"] {
+        let tool = tools
+            .iter()
+            .find(|t| t.name == tool_name)
+            .unwrap_or_else(|| panic!("missing tool {tool_name}"));
+        let schema = serde_json::to_value(
+            tool.output_schema
+                .as_ref()
+                .expect("tool must have output_schema"),
+        )
+        .unwrap();
+        let props = schema["properties"].as_object().unwrap();
+        assert!(
+            props.contains_key("total"),
+            "{tool_name} outputSchema missing 'total'"
+        );
+        assert!(
+            props.contains_key("has_more"),
+            "{tool_name} outputSchema missing 'has_more'"
+        );
+    }
+
+    // 2. get_digest pagination: truncated page, final page, exact boundary, past-end, and tag filter
+    let page1 = extract_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("get_digest").with_arguments(
+                    json!({ "limit": 3, "offset": 0, "refresh_stale": false })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(page1["items"].as_array().unwrap().len(), 3);
+    assert_eq!(page1["total"], 5);
+    assert_eq!(page1["has_more"], true);
+
+    let page2 = extract_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("get_digest").with_arguments(
+                    json!({ "limit": 3, "offset": 3, "refresh_stale": false })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(page2["items"].as_array().unwrap().len(), 2);
+    assert_eq!(page2["total"], 5);
+    assert_eq!(page2["has_more"], false);
+
+    let exact = extract_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("get_digest").with_arguments(
+                    json!({ "limit": 5, "offset": 0, "refresh_stale": false })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(exact["items"].as_array().unwrap().len(), 5);
+    assert_eq!(exact["total"], 5);
+    assert_eq!(exact["has_more"], false);
+
+    let past_end = extract_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("get_digest").with_arguments(
+                    json!({ "limit": 3, "offset": 10, "refresh_stale": false })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(past_end["items"].as_array().unwrap().len(), 0);
+    assert_eq!(past_end["total"], 5);
+    assert_eq!(past_end["has_more"], false);
+
+    let tagged = extract_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("get_digest").with_arguments(
+                    json!({ "tag": "rust", "limit": 2, "offset": 0, "refresh_stale": false })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(tagged["items"].as_array().unwrap().len(), 2);
+    assert_eq!(tagged["total"], 3);
+    assert_eq!(tagged["has_more"], true);
+
+    // 3. read_feed pagination
+    let read_p1 = extract_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("read_feed").with_arguments(
+                    json!({ "feed_id": f1.id, "limit": 2, "offset": 0 })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(read_p1["items"].as_array().unwrap().len(), 2);
+    assert_eq!(read_p1["total"], 3);
+    assert_eq!(read_p1["has_more"], true);
+
+    let read_p2 = extract_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("read_feed").with_arguments(
+                    json!({ "feed_id": f1.id, "limit": 2, "offset": 2 })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(read_p2["items"].as_array().unwrap().len(), 1);
+    assert_eq!(read_p2["total"], 3);
+    assert_eq!(read_p2["has_more"], false);
+
+    let read_exact = extract_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("read_feed").with_arguments(
+                    json!({ "feed_id": f1.id, "limit": 3, "offset": 0 })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(read_exact["items"].as_array().unwrap().len(), 3);
+    assert_eq!(read_exact["total"], 3);
+    assert_eq!(read_exact["has_more"], false);
+
+    let read_past = extract_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("read_feed").with_arguments(
+                    json!({ "feed_id": f1.id, "limit": 2, "offset": 10 })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(read_past["items"].as_array().unwrap().len(), 0);
+    assert_eq!(read_past["total"], 3);
+    assert_eq!(read_past["has_more"], false);
+
+    // 4. search_items pagination
+    let search_p1 = extract_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("search_items").with_arguments(
+                    json!({ "query": "pagination", "limit": 2, "offset": 0 })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(search_p1["count"], 2);
+    assert_eq!(search_p1["total"], 5);
+    assert_eq!(search_p1["has_more"], true);
+
+    let search_p2 = extract_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("search_items").with_arguments(
+                    json!({ "query": "pagination", "limit": 2, "offset": 4 })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(search_p2["count"], 1);
+    assert_eq!(search_p2["total"], 5);
+    assert_eq!(search_p2["has_more"], false);
+
+    let search_exact = extract_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("search_items").with_arguments(
+                    json!({ "query": "pagination", "limit": 5, "offset": 0 })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(search_exact["count"], 5);
+    assert_eq!(search_exact["total"], 5);
+    assert_eq!(search_exact["has_more"], false);
+
+    let search_past = extract_tool_json(
+        &client
+            .call_tool(
+                CallToolRequestParams::new("search_items").with_arguments(
+                    json!({ "query": "pagination", "limit": 2, "offset": 10 })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                ),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(search_past["count"], 0);
+    assert_eq!(search_past["total"], 5);
+    assert_eq!(search_past["has_more"], false);
+
+    drop(client);
+    let _ = server_handle.await;
+}

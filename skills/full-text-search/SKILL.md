@@ -44,6 +44,7 @@ Use `search_items` to search across cached content:
 - **No raw boolean, wildcard, or column operators**: Words and syntax like `AND`, `OR`, `NOT`, `NEAR`, `*`, and `title:foo` are treated as literal search tokens (both inside and outside quotes) rather than FTS5 operators—keep queries to plain keywords and quoted phrases so you don't accidentally require literal `"OR"` or `"NOT"` in results
 - **Content coverage**: Full `content_text` is always indexed and searched even when `include_content` is `false`
 - **Timestamps**: Returned items include both numeric `published_at` and RFC3339 UTC `published_at_iso`
+- **Pagination**: Responses include `count` (items on this page), `total` (all matching items), and `has_more` (`true` when more pages remain via `offset`)
 
 ## Filtering by Feed
 
@@ -86,7 +87,7 @@ Use `since` and `until` to filter by publication date:
 1. **Use plain keywords and quoted phrases**: Stick to 2–4 specific content words or balanced double-quoted phrases (e.g., `"borrow checker"`) instead of boolean operators (`OR`/`NOT`), wildcards (`*`), or column prefixes (`title:`)
 2. **Combine filters**: Pair `query` with `feed_id`, `tag`, `since`, and `until` to narrow results
 3. **Keep responses compact**: Leave `include_content: false` while scanning matches, then fetch specific feeds/items with `include_content: true` only when full article text is needed
-4. **Use pagination**: Advance `offset` with `limit` to page through larger result sets
+4. **Use pagination**: Check `has_more` and `total`, and advance `offset` with `limit` until `has_more` is `false`
 5. **Pair with `get_digest`**: Use `search_items` for keyword lookup and `get_digest` for chronological browsing
 
 ## Common Workflows

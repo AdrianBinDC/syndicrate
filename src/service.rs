@@ -93,6 +93,10 @@ pub struct ReadFeedResponse {
     pub from_cache: bool,
     pub not_modified: bool,
     pub stale_fallback: bool,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub has_more: bool,
     pub items: Vec<ItemRecord>,
 }
 
@@ -104,6 +108,10 @@ pub struct DigestResponse {
     pub stale_feeds_queued: usize,
     pub cache_hits: usize,
     pub refresh_errors: usize,
+    #[serde(default)]
+    pub total: usize,
+    #[serde(default)]
+    pub has_more: bool,
     pub items: Vec<DigestItem>,
 }
 
@@ -532,21 +540,26 @@ impl SyndicrateService {
             }
         };
 
-        let (updated_feed, items) = self
+        let (updated_feed, items, total) = self
             .run_store(move |store| {
                 let f = store
                     .get_feed(feed_id)?
                     .ok_or_else(|| SyndicrateError::NotFound(format!("feed {feed_id}")))?;
-                let items = store.list_items(feed_id, limit, offset, since, until)?;
-                Ok((f, items))
+                let (items, total) =
+                    store.list_items_with_total(feed_id, limit, offset, since, until)?;
+                Ok((f, items, total))
             })
             .await?;
+
+        let has_more = offset.saturating_add(items.len()) < total;
 
         Ok(ReadFeedResponse {
             feed: updated_feed,
             from_cache,
             not_modified,
             stale_fallback,
+            total,
+            has_more,
             items,
         })
     }
@@ -655,13 +668,14 @@ impl SyndicrateService {
             }
         }
 
-        let items = {
+        let (items, total) = {
             let tag = tag.map(str::to_string);
             self.run_store(move |store| {
-                store.list_digest(tag.as_deref(), since, until, limit, offset)
+                store.list_digest_with_total(tag.as_deref(), since, until, limit, offset)
             })
             .await?
         };
+        let has_more = offset.saturating_add(items.len()) < total;
 
         info!(
             feeds_checked = feeds.len(),
@@ -670,6 +684,8 @@ impl SyndicrateService {
             cache_hits,
             refresh_errors,
             items_returned = items.len(),
+            total_items = total,
+            has_more,
             "built feed digest"
         );
 
@@ -679,6 +695,8 @@ impl SyndicrateService {
             stale_feeds_queued,
             cache_hits,
             refresh_errors,
+            total,
+            has_more,
             items,
         })
     }
@@ -746,6 +764,35 @@ impl SyndicrateService {
         let tag = tag.map(str::to_string);
         self.run_store(move |store| {
             store.search_items(&query, feed_id, tag.as_deref(), since, until, limit, offset)
+        })
+        .await
+    }
+
+    /// Full-text search across cached articles and podcast episodes, returning `(items, total)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_items_with_total(
+        &self,
+        query: &str,
+        feed_id: Option<i64>,
+        tag: Option<&str>,
+        since: Option<i64>,
+        until: Option<i64>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<DigestItem>, usize)> {
+        self.maybe_evict_expired().await?;
+        let query = query.to_string();
+        let tag = tag.map(str::to_string);
+        self.run_store(move |store| {
+            store.search_items_with_total(
+                &query,
+                feed_id,
+                tag.as_deref(),
+                since,
+                until,
+                limit,
+                offset,
+            )
         })
         .await
     }
