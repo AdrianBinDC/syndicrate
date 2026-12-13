@@ -17,6 +17,7 @@ RUN apt-get update \
     && chown syndicrate:syndicrate /data
 
 COPY --from=build /src/target/release/syndicrate /usr/local/bin/syndicrate
+COPY skills ./skills
 
 ENV SYNDICRATE_DB_PATH=/data/syndicrate.db
 ENV SYNDICRATE_BIND=0.0.0.0:8088
