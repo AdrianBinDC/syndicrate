@@ -5,11 +5,12 @@ use chrono::{DateTime, NaiveDate, Utc};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{
-    GetSkillRequestParams, GetSkillResult, Implementation, ListResourceTemplatesResult,
-    ListResourcesResult, ListSkillsResult, PaginatedRequestParams,
-    ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult, ReadResourceRequestParams,
-    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate,
-    ServerCapabilities, ServerConfig, SkillFrontmatter, SkillResource, SkillResources,
+    CacheScope, DiscoverResult, GetSkillRequestParams, GetSkillResult, Implementation,
+    ListResourceTemplatesResult, ListResourcesResult, ListSkillsResult, ListToolsResult,
+    PaginatedRequestParams, ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+    ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig, SkillFrontmatter,
+    SkillResource, SkillResources,
 };
 use rmcp::service::RequestContext;
 use rmcp::{tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler};
@@ -936,6 +937,30 @@ impl ServerHandler for SyndicrateServer {
         config
     }
 
+    async fn discover(
+        &self,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<DiscoverResult, ErrorData> {
+        Ok(DiscoverResult::from_server_info(
+            self.supported_protocol_versions().into_owned(),
+            self.get_info(),
+        )
+        .with_ttl_ms(3_600_000)
+        .with_cache_scope(CacheScope::Public))
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListToolsResult, ErrorData> {
+        let mut tools = self.tool_router.list_all();
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(ListToolsResult::with_all_items(tools)
+            .with_ttl_ms(300_000)
+            .with_cache_scope(CacheScope::Public))
+    }
+
     async fn list_skills(
         &self,
         _request: Option<PaginatedRequestParams>,
@@ -992,7 +1017,9 @@ impl ServerHandler for SyndicrateServer {
 
         resources.extend(self.skills.resources());
 
-        Ok(ListResourcesResult::with_all_items(resources))
+        Ok(ListResourcesResult::with_all_items(resources)
+            .with_ttl_ms(60_000)
+            .with_cache_scope(CacheScope::Private))
     }
 
     async fn list_resource_templates(
@@ -1006,7 +1033,9 @@ impl ServerHandler for SyndicrateServer {
                 .with_description("Recent cached items/episodes for feed {id}")
                 .with_mime_type("application/json"),
         ];
-        Ok(ListResourceTemplatesResult::with_all_items(templates))
+        Ok(ListResourceTemplatesResult::with_all_items(templates)
+            .with_ttl_ms(300_000)
+            .with_cache_scope(CacheScope::Public))
     }
 
     async fn read_resource(
@@ -1017,9 +1046,17 @@ impl ServerHandler for SyndicrateServer {
         let uri = request.uri.as_str();
 
         if uri.starts_with("skill://") {
-            let result = self.skills.read_resource(uri).ok_or_else(|| {
-                ErrorData::resource_not_found(format!("unknown skill resource URI '{uri}'"), None)
-            })?;
+            let result = self
+                .skills
+                .read_resource(uri)
+                .ok_or_else(|| {
+                    ErrorData::resource_not_found(
+                        format!("unknown skill resource URI '{uri}'"),
+                        None,
+                    )
+                })?
+                .with_ttl_ms(300_000)
+                .with_cache_scope(CacheScope::Public);
             return Ok(ReadResourceResponse::Complete(result));
         }
 
@@ -1051,9 +1088,11 @@ impl ServerHandler for SyndicrateServer {
 
         let content =
             ResourceContents::text(payload, request.uri).with_mime_type("application/json");
-        Ok(ReadResourceResponse::Complete(ReadResourceResult::new(
-            vec![content],
-        )))
+        Ok(ReadResourceResponse::Complete(
+            ReadResourceResult::new(vec![content])
+                .with_ttl_ms(0)
+                .with_cache_scope(CacheScope::Private),
+        ))
     }
 }
 
