@@ -414,6 +414,14 @@ impl Store {
         Ok(feeds)
     }
 
+    pub fn list_tags(&self) -> Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT DISTINCT tag FROM feed_tags ORDER BY tag ASC")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+
     pub fn update_feed(&self, id: i64, patch: UpdateFeedPatch, now: i64) -> Result<FeedRecord> {
         let existing = self
             .get_feed(id)?
@@ -1081,6 +1089,37 @@ mod tests {
         assert!(store.delete_feed(f1.id).unwrap());
         assert!(!store.delete_feed(f1.id).unwrap());
         assert!(store.get_feed(f1.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn list_tags_returns_normalized_deduplicated_sorted_tags() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(store.list_tags().unwrap().is_empty());
+
+        let f1 = store
+            .create_feed(
+                sample_feed(
+                    "https://a.example/rss",
+                    "Alpha",
+                    &["Rust", " tech ", "rust", ""],
+                ),
+                1000,
+            )
+            .unwrap();
+        let _f2 = store
+            .create_feed(
+                sample_feed("https://b.example/rss", "Beta", &["podcasts", "Tech", "AI"]),
+                1001,
+            )
+            .unwrap();
+
+        assert_eq!(
+            store.list_tags().unwrap(),
+            vec!["ai", "podcasts", "rust", "tech"]
+        );
+
+        assert!(store.delete_feed(f1.id).unwrap());
+        assert_eq!(store.list_tags().unwrap(), vec!["ai", "podcasts", "tech"]);
     }
 
     #[test]

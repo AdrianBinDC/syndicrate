@@ -272,6 +272,10 @@ impl SyndicrateService {
             .await
     }
 
+    pub async fn list_tags(&self) -> Result<Vec<String>> {
+        self.run_store(|store| store.list_tags()).await
+    }
+
     pub async fn get_feed(&self, feed_id: i64) -> Result<FeedRecord> {
         self.run_store(move |store| {
             store

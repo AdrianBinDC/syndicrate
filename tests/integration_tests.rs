@@ -1990,6 +1990,206 @@ async fn mcp_cache_hints_and_deterministic_tool_ordering() {
     let _ = server_handle.await;
 }
 
+#[tokio::test]
+async fn mcp_prompts_and_argument_completions_work_over_wire() {
+    let feed_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/feed.xml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(RSS_PODCAST_V1))
+        .mount(&feed_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(1_796_700_000));
+    let (service, _tel) = build_test_service(None, feed_server.uri(), false, 1024 * 1024, clock);
+    let feed = service
+        .create_feed(
+            format!("{}/feed.xml", feed_server.uri()),
+            None,
+            vec!["rust".to_string(), "podcasts".to_string()],
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+    use rmcp::model::{
+        ArgumentInfo, CompleteRequestParams, GetPromptRequestParams, Reference, Role,
+    };
+    use rmcp::ServiceExt as RmcpServiceExt;
+
+    let server = SyndicrateServer::new(service);
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server_handle = tokio::spawn(async move {
+        let running = server.serve(server_io).await.unwrap();
+        let _ = running.waiting().await;
+    });
+
+    let client = ().serve(client_io).await.unwrap();
+
+    // 1. Server capabilities advertise prompts and completions
+    let peer_info = client
+        .peer_info()
+        .expect("server initialize info should be present");
+    assert!(
+        peer_info.capabilities.prompts.is_some(),
+        "expected prompts capability to be enabled"
+    );
+    assert!(
+        peer_info.capabilities.completions.is_some(),
+        "expected completions capability to be enabled"
+    );
+
+    // 2. prompts/list returns all 3 curated prompts in deterministic order
+    let prompts = client.list_all_prompts().await.unwrap();
+    let prompt_names: Vec<&str> = prompts.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(
+        prompt_names,
+        vec!["daily-briefing", "podcast-roundup", "topic-deep-dive"]
+    );
+
+    // 3. prompts/get succeeds for all 3 prompts with arguments
+    let daily = client
+        .get_prompt(
+            GetPromptRequestParams::new("daily-briefing").with_arguments(
+                serde_json::json!({ "tag": "rust", "since": "24h" })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(daily.messages.len(), 1);
+    assert_eq!(daily.messages[0].role, Role::User);
+    let daily_text = serde_json::to_value(&daily.messages[0].content).unwrap()["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(daily_text.contains("get_digest"));
+    assert!(daily_text.contains("rust"));
+
+    let roundup = client
+        .get_prompt(
+            GetPromptRequestParams::new("podcast-roundup").with_arguments(
+                serde_json::json!({ "topic": "systems programming", "tag": "podcasts" })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(roundup.messages.len(), 1);
+    let roundup_text = serde_json::to_value(&roundup.messages[0].content).unwrap()["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(roundup_text.contains("search_podcasts"));
+    assert!(roundup_text.contains("preview_feed"));
+    assert!(roundup_text.contains("get_digest"));
+
+    let deep_dive = client
+        .get_prompt(
+            GetPromptRequestParams::new("topic-deep-dive").with_arguments(
+                serde_json::json!({ "query": "async rust", "tag": "rust", "since": "7d" })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(deep_dive.messages.len(), 1);
+    let deep_dive_text = serde_json::to_value(&deep_dive.messages[0].content).unwrap()["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(deep_dive_text.contains("search_items"));
+    assert!(deep_dive_text.contains("async rust"));
+
+    // Error cases: missing/blank required `query` and unknown prompt name
+    let missing_query = client
+        .get_prompt(GetPromptRequestParams::new("topic-deep-dive"))
+        .await;
+    assert!(
+        missing_query.is_err(),
+        "expected error when query is missing"
+    );
+
+    let blank_query = client
+        .get_prompt(
+            GetPromptRequestParams::new("topic-deep-dive").with_arguments(
+                serde_json::json!({ "query": "   " })
+                    .as_object()
+                    .cloned()
+                    .unwrap(),
+            ),
+        )
+        .await;
+    assert!(blank_query.is_err(), "expected error when query is blank");
+
+    let unknown_prompt = client
+        .get_prompt(GetPromptRequestParams::new("nonexistent-prompt"))
+        .await;
+    assert!(
+        unknown_prompt.is_err(),
+        "expected error for unknown prompt name"
+    );
+
+    // 4. completion/complete autocompletes tags, since presets, and feed IDs
+    let tag_comp = client
+        .complete(CompleteRequestParams::new(
+            Reference::for_prompt("daily-briefing"),
+            ArgumentInfo::new("tag", "ru"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(tag_comp.completion.values, vec!["rust"]);
+    assert_eq!(tag_comp.completion.total, Some(1));
+    assert_eq!(tag_comp.completion.has_more, Some(false));
+
+    let tag_comp_case = client
+        .complete(CompleteRequestParams::new(
+            Reference::for_prompt("topic-deep-dive"),
+            ArgumentInfo::new("tag", "PO"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(tag_comp_case.completion.values, vec!["podcasts"]);
+
+    let since_comp = client
+        .complete(CompleteRequestParams::new(
+            Reference::for_prompt("daily-briefing"),
+            ArgumentInfo::new("since", "2"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(since_comp.completion.values, vec!["24h"]);
+
+    let feed_id_str = feed.id.to_string();
+    let feed_id_prefix = &feed_id_str[..1];
+    let resource_comp = client
+        .complete(CompleteRequestParams::new(
+            Reference::for_resource("rss://feeds/{id}/items"),
+            ArgumentInfo::new("id", feed_id_prefix),
+        ))
+        .await
+        .unwrap();
+    assert!(resource_comp.completion.values.contains(&feed_id_str));
+
+    let unmatched_comp = client
+        .complete(CompleteRequestParams::new(
+            Reference::for_prompt("unknown-prompt"),
+            ArgumentInfo::new("tag", "ru"),
+        ))
+        .await
+        .unwrap();
+    assert!(unmatched_comp.completion.values.is_empty());
+
+    let _ = client.cancel().await;
+    let _ = server_handle.await;
+}
+
 #[derive(Clone, Default)]
 struct RecordingProgressClient {
     notifications: Arc<tokio::sync::Mutex<Vec<rmcp::model::ProgressNotificationParam>>>,
