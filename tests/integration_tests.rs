@@ -1558,6 +1558,7 @@ async fn mcp_tools_have_correct_annotations() {
         ("update_feed", false, false, true, false),
         ("delete_feed", false, true, true, false),
         ("purge_cache", false, true, true, false),
+        ("load_skill", true, false, true, false),
     ];
 
     let actual_names: std::collections::BTreeSet<&str> =

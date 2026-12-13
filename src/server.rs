@@ -30,7 +30,8 @@ syndicrate is a privacy-preserving RSS, Atom, JSON Feed, and podcast MCP server.
 - Use `read_feed` to browse paginated items for a single feed (cache-first with ETag/304 conditional refresh).
 - Use `get_digest` for recent updates across all feeds or by tag, and `search_items` for full-text search over cached articles and episodes.
 - Items include RFC3339 UTC `published_at_iso` alongside `published_at`; `since`/`until` accept RFC3339 (with timezone offsets), `YYYY-MM-DD`, Unix seconds, or relative windows (`24h`/`7d`). Set `include_summary=false` for compact headline/link/timestamp listings, and `include_content=true` when full body text is needed.
-- Use `purge_cache` for cache maintenance and `get_stats` (or `rss://stats`) for privacy-scrubbed aggregate telemetry.";
+- Use `purge_cache` for cache maintenance and `get_stats` (or `rss://stats`) for privacy-scrubbed aggregate telemetry.
+- Use `load_skill` (omit arguments to list, or pass a skill name or `skill://` URI to read) to load workflow guides for feed management, digests, search, and podcast discovery.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct CreateFeedArgs {
@@ -194,6 +195,13 @@ pub struct PurgeCacheArgs {
     pub all: bool,
 }
 
+#[derive(Debug, Deserialize, Default, JsonSchema)]
+pub struct LoadSkillArgs {
+    /// Optional skill name (e.g. "podcast-discovery"), skill URI (e.g. "skill://podcast-discovery/SKILL.md"), or nested skill resource URI. Omit to list all available skills.
+    #[serde(alias = "uri")]
+    pub skill: Option<String>,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -297,6 +305,20 @@ fn to_json_tool_result<T: Serialize>(
         CallToolResult::success(vec![ContentBlock::text(text)]),
         payload_bytes,
     ))
+}
+
+fn extract_skill_resource_text(result: ReadResourceResult) -> AppResult<(String, Option<String>)> {
+    match result.contents.into_iter().next() {
+        Some(ResourceContents::TextResourceContents {
+            text, mime_type, ..
+        }) => Ok((text, mime_type)),
+        Some(ResourceContents::BlobResourceContents {
+            blob, mime_type, ..
+        }) => Ok((blob, mime_type)),
+        Some(_) | None => Err(SyndicrateError::NotFound(
+            "skill resource content unavailable".into(),
+        )),
+    }
 }
 
 #[derive(Clone)]
@@ -722,6 +744,103 @@ impl SyndicrateServer {
     async fn get_stats(&self) -> std::result::Result<CallToolResult, ErrorData> {
         self.tracked("get_stats", || async move { self.service.stats() })
             .await
+    }
+
+    #[tool(
+        name = "load_skill",
+        description = "List available syndicrate workflow skills (when called with no arguments) or load a skill's full Markdown instructions and resource manifest by short name (e.g. \"podcast-discovery\") or skill:// URI. Read-only bridge over the MCP Skills extension for tool-only clients.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
+    )]
+    async fn load_skill(
+        &self,
+        Parameters(args): Parameters<LoadSkillArgs>,
+    ) -> std::result::Result<CallToolResult, ErrorData> {
+        self.tracked("load_skill", || async move {
+            let target = args
+                .skill
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+
+            let Some(target) = target else {
+                let listed = self.skills.list_skills();
+                let skills: Vec<_> = listed
+                    .skills
+                    .into_iter()
+                    .map(|s| {
+                        json!({
+                            "name": s.frontmatter.name,
+                            "uri": s.uri,
+                            "description": s.frontmatter.description,
+                            "resources": s.resources,
+                        })
+                    })
+                    .collect();
+                return Ok(json!({
+                    "count": skills.len(),
+                    "skills": skills,
+                }));
+            };
+
+            if target.starts_with("skill://") {
+                if let Ok(got) = self.skills.get_skill(target) {
+                    let res = self.skills.read_resource(&got.skill.uri).ok_or_else(|| {
+                        SyndicrateError::NotFound(format!("skill resource '{}'", got.skill.uri))
+                    })?;
+                    let (content, _mime) = extract_skill_resource_text(res)?;
+                    return Ok(json!({
+                        "name": got.skill.frontmatter.name,
+                        "uri": got.skill.uri,
+                        "frontmatter": got.skill.frontmatter,
+                        "content": content,
+                        "resources": got.skill.resources,
+                    }));
+                }
+
+                if let Some(res) = self.skills.read_resource(target) {
+                    let (content, mime_type) = extract_skill_resource_text(res)?;
+                    return Ok(json!({
+                        "uri": target,
+                        "mime_type": mime_type,
+                        "content": content,
+                    }));
+                }
+
+                return Err(SyndicrateError::NotFound(format!(
+                    "skill '{target}' (call load_skill with no arguments to list available skills)"
+                )));
+            }
+
+            let listed = self.skills.list_skills();
+            let skill = listed
+                .skills
+                .into_iter()
+                .find(|s| s.name() == target)
+                .ok_or_else(|| {
+                    SyndicrateError::NotFound(format!(
+                        "skill '{target}' (call load_skill with no arguments to list available skills)"
+                    ))
+                })?;
+
+            let res = self.skills.read_resource(&skill.uri).ok_or_else(|| {
+                SyndicrateError::NotFound(format!("skill resource '{}'", skill.uri))
+            })?;
+            let (content, _mime) = extract_skill_resource_text(res)?;
+
+            Ok(json!({
+                "name": skill.frontmatter.name,
+                "uri": skill.uri,
+                "frontmatter": skill.frontmatter,
+                "content": content,
+                "resources": skill.resources,
+            }))
+        })
+        .await
     }
 }
 
