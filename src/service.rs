@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -34,7 +35,7 @@ pub fn system_clock() -> Clock {
     })
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PreviewItem {
     pub guid: String,
     pub title: String,
@@ -68,7 +69,7 @@ pub struct PreviewItem {
     pub episode_number: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PreviewFeedResponse {
     pub url: String,
     pub title: String,
@@ -84,7 +85,7 @@ pub struct PreviewFeedResponse {
     pub items: Vec<PreviewItem>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ReadFeedResponse {
     pub feed: FeedRecord,
     pub from_cache: bool,
@@ -93,7 +94,7 @@ pub struct ReadFeedResponse {
     pub items: Vec<ItemRecord>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DigestResponse {
     pub feeds_checked: usize,
     pub feeds_refreshed: usize,
@@ -102,7 +103,7 @@ pub struct DigestResponse {
     pub items: Vec<DigestItem>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PodcastSearchToolResponse {
     pub provider: String,
     pub fallback_used: bool,

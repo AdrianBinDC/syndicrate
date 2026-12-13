@@ -344,13 +344,25 @@ async fn mcp_load_skill_tool_lists_loads_nested_and_blocks_traversal() {
     assert_eq!(annotations.destructive_hint, Some(false));
     assert_eq!(annotations.idempotent_hint, Some(true));
     assert_eq!(annotations.open_world_hint, Some(false));
+    let load_schema = load_tool
+        .output_schema
+        .as_ref()
+        .expect("load_skill must have output_schema");
+    assert_eq!(
+        load_schema.get("type").and_then(|v| v.as_str()),
+        Some("object")
+    );
 
     // 2. Calling load_skill with no arguments lists all 4 built-in skills
-    let listed_json = extract_tool_json(
-        &client
-            .call_tool(CallToolRequestParams::new("load_skill"))
-            .await
-            .unwrap(),
+    let listed_result = client
+        .call_tool(CallToolRequestParams::new("load_skill"))
+        .await
+        .unwrap();
+    let listed_json = extract_tool_json(&listed_result);
+    assert_eq!(
+        listed_result.structured_content.as_ref(),
+        Some(&listed_json),
+        "load_skill list structured_content must match text JSON"
     );
     assert_eq!(listed_json["count"], 4);
     let skills = listed_json["skills"].as_array().unwrap();
@@ -375,11 +387,15 @@ async fn mcp_load_skill_tool_lists_loads_nested_and_blocks_traversal() {
         .as_object()
         .cloned()
         .unwrap();
-    let by_name = extract_tool_json(
-        &client
-            .call_tool(CallToolRequestParams::new("load_skill").with_arguments(by_name_args))
-            .await
-            .unwrap(),
+    let by_name_result = client
+        .call_tool(CallToolRequestParams::new("load_skill").with_arguments(by_name_args))
+        .await
+        .unwrap();
+    let by_name = extract_tool_json(&by_name_result);
+    assert_eq!(
+        by_name_result.structured_content.as_ref(),
+        Some(&by_name),
+        "load_skill detail structured_content must match text JSON"
     );
     assert_eq!(by_name["name"], "podcast-discovery");
     assert_eq!(by_name["uri"], "skill://podcast-discovery/SKILL.md");

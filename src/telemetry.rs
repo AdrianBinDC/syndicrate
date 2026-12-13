@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tracing::warn;
@@ -32,7 +33,7 @@ pub fn init_logging(log_format: &str) {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct ToolMetrics {
     pub calls: u64,
     pub errors: u64,
@@ -50,7 +51,7 @@ struct ToolAccumulator {
 
 /// Privacy-preserving telemetry snapshot.
 /// Contains strictly aggregate operational metrics — never URLs, feed titles, queries, or credentials.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct TelemetrySnapshot {
     pub service: String,
     pub version: String,
@@ -66,7 +67,7 @@ pub struct TelemetrySnapshot {
     pub store: Option<StoreCounts>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CacheMetrics {
     pub hits: u64,
     pub misses: u64,
@@ -75,14 +76,14 @@ pub struct CacheMetrics {
     pub hit_ratio: f64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct NetworkMetrics {
     pub fetches: u64,
     pub errors: u64,
     pub provider_fallbacks: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SecurityMetrics {
     pub ssrf_blocks: u64,
 }
