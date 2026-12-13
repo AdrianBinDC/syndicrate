@@ -203,8 +203,8 @@ async fn preview_feed_uses_podcastindex_and_does_not_persist_to_store() {
     assert_eq!(preview.items[0].content_text, None);
 
     // Zero database persistence!
-    assert!(service.list_feeds(None, None).unwrap().is_empty());
-    let counts = service.stats().unwrap().store.unwrap();
+    assert!(service.list_feeds(None, None).await.unwrap().is_empty());
+    let counts = service.stats().await.unwrap().store.unwrap();
     assert_eq!(counts.feeds, 0);
     assert_eq!(counts.cached_items, 0);
 }
@@ -262,7 +262,7 @@ async fn preview_feed_falls_back_to_direct_rss_honors_since_and_include_content(
     assert_eq!(all.items[1].guid, "ep-old");
 
     // Still zero database persistence
-    assert!(service.list_feeds(None, None).unwrap().is_empty());
+    assert!(service.list_feeds(None, None).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -276,7 +276,7 @@ async fn preview_feed_enforces_ssrf_guard() {
         .await
         .unwrap_err();
     assert!(matches!(err, SyndicrateError::UnsafeUrl(_)));
-    assert_eq!(service.stats().unwrap().security.ssrf_blocks, 1);
+    assert_eq!(service.stats().await.unwrap().security.ssrf_blocks, 1);
 }
 
 #[tokio::test]
@@ -395,7 +395,7 @@ async fn preview_feed_mcp_tool_wire_protocol_and_schema() {
         .contains("Full long body content"));
 
     // Still 0 subscriptions persisted
-    assert!(service.list_feeds(None, None).unwrap().is_empty());
+    assert!(service.list_feeds(None, None).await.unwrap().is_empty());
 
     let _ = client.cancel().await;
     let _ = server_handle.await;

@@ -303,7 +303,7 @@ async fn podcast_search_falls_back_to_apple_on_podcastindex_failure_and_missing_
     assert_eq!(resp.results[0].title, "Oxide and Friends");
     assert_eq!(resp.results[0].categories, vec!["Technology"]);
 
-    let stats = service_with_pi.stats().unwrap();
+    let stats = service_with_pi.stats().await.unwrap();
     assert_eq!(stats.network.provider_fallbacks, 1);
     assert_eq!(stats.providers.get("apple"), Some(&1));
 
@@ -457,11 +457,11 @@ async fn cache_first_conditional_304_refresh_stale_fallback_and_30_day_eviction(
 
     // Advance 31 days past last cache time -> retention eviction clears expired items while keeping subscription!
     clock.store(t0 + 5000 + (31 * 86_400), Ordering::SeqCst);
-    let evicted = service.purge_cache(false).unwrap();
+    let evicted = service.purge_cache(false).await.unwrap();
     assert_eq!(evicted.items_deleted, 2);
-    assert!(service.get_feed(feed.id).is_ok()); // Subscription preserved!
+    assert!(service.get_feed(feed.id).await.is_ok()); // Subscription preserved!
 
-    let stats = service.stats().unwrap();
+    let stats = service.stats().await.unwrap();
     assert_eq!(stats.cache.hits, 1);
     assert_eq!(stats.cache.conditional_304, 1);
     assert_eq!(stats.cache.evictions, 2);
@@ -541,12 +541,14 @@ async fn multi_format_digest_fts5_search_and_crud_lifecycle() {
     // FTS5 search finds items across RSS/Atom/JSON feeds
     let hits = service
         .search_items("io_uring", None, Some("linux"), None, None, 10, 0)
+        .await
         .unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].feed_id, f_atom.id);
 
     let db_hits = service
         .search_items("FTS5", None, None, None, None, 10, 0)
+        .await
         .unwrap();
     assert_eq!(db_hits.len(), 1);
     assert_eq!(db_hits[0].feed_id, f_json.id);
@@ -561,14 +563,19 @@ async fn multi_format_digest_fts5_search_and_crud_lifecycle() {
                 ..Default::default()
             },
         )
+        .await
         .unwrap();
     assert_eq!(updated.title, "SQLite Radar");
-    assert_eq!(service.list_feeds(Some("rust"), None).unwrap().len(), 3);
+    assert_eq!(
+        service.list_feeds(Some("rust"), None).await.unwrap().len(),
+        3
+    );
 
     // Delete feed and verify items disappear from FTS5 search
-    assert!(service.delete_feed(f_json.id).unwrap());
+    assert!(service.delete_feed(f_json.id).await.unwrap());
     assert!(service
         .search_items("FTS5", None, None, None, None, 10, 0)
+        .await
         .unwrap()
         .is_empty());
 }
@@ -601,7 +608,7 @@ async fn ssrf_guard_blocks_private_urls_and_malicious_redirects() {
         );
     }
 
-    let stats = service.stats().unwrap();
+    let stats = service.stats().await.unwrap();
     assert_eq!(stats.security.ssrf_blocks, 5);
 
     // Also verify redirect handling: valid 301 updates feed URL, malicious redirect to file:// is blocked.
@@ -704,7 +711,7 @@ async fn rejects_oversized_and_malformed_feeds_with_clean_rollback() {
     assert!(matches!(err_parse, SyndicrateError::Parse(_)));
 
     // Neither failed feed left an orphan subscription behind
-    assert!(service.list_feeds(None, None).unwrap().is_empty());
+    assert!(service.list_feeds(None, None).await.unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -746,7 +753,7 @@ async fn privacy_preserving_telemetry_and_otlp_export_never_leak_pii() {
         .unwrap();
 
     // Verify local telemetry snapshot contains zero PII
-    let stats_json = serde_json::to_string(&service.stats().unwrap()).unwrap();
+    let stats_json = serde_json::to_string(&service.stats().await.unwrap()).unwrap();
     assert!(!stats_json.contains("secret-token-xyz987"));
     assert!(!stats_json.contains("My Private Feed Title"));
     assert!(!stats_json.contains("Systems Cast"));
@@ -1610,4 +1617,57 @@ async fn mcp_tools_have_correct_annotations() {
 
     let _ = client.cancel().await;
     let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn concurrent_store_operations_run_cleanly_on_shared_service() {
+    let feed_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/feed.xml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(RSS_PODCAST_V1))
+        .mount(&feed_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(1_796_700_000));
+    let (service, _tel) = build_test_service(None, feed_server.uri(), false, 1024 * 1024, clock);
+
+    let feed = service
+        .create_feed(
+            format!("{}/feed.xml", feed_server.uri()),
+            None,
+            vec!["systems".into()],
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+    assert!(feed.id > 0);
+
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..8 {
+        let svc = service.clone();
+        set.spawn(async move {
+            let feeds = svc.list_feeds(None, None).await.unwrap();
+            assert_eq!(feeds.len(), 1);
+
+            let hits = svc
+                .search_items("borrow", None, None, None, None, 10, 0)
+                .await
+                .unwrap();
+            assert!(!hits.is_empty(), "iteration {i} expected search hits");
+
+            let digest = svc
+                .get_digest(Some("systems"), None, None, 10, 0, false)
+                .await
+                .unwrap();
+            assert_eq!(digest.feeds_checked, 1);
+
+            let stats = svc.stats().await.unwrap();
+            assert_eq!(stats.store.unwrap().feeds, 1);
+        });
+    }
+
+    while let Some(res) = set.join_next().await {
+        res.unwrap();
+    }
 }

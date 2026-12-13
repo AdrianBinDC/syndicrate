@@ -163,10 +163,20 @@ impl SyndicrateService {
         (self.clock)()
     }
 
-    fn lock_store(&self) -> Result<std::sync::MutexGuard<'_, Store>> {
-        self.store
-            .lock()
-            .map_err(|_| SyndicrateError::Store("store mutex poisoned".into()))
+    async fn run_store<F, T>(&self, f: F) -> Result<T>
+    where
+        F: FnOnce(&Store) -> Result<T> + Send + 'static,
+        T: Send + 'static,
+    {
+        let store = Arc::clone(&self.store);
+        tokio::task::spawn_blocking(move || {
+            let guard = store
+                .lock()
+                .map_err(|_| SyndicrateError::Store("store mutex poisoned".into()))?;
+            f(&guard)
+        })
+        .await
+        .map_err(|err| SyndicrateError::Store(format!("store worker task failed: {err}")))?
     }
 
     fn validate_url_with_telemetry(&self, raw: &str) -> Result<String> {
@@ -201,19 +211,22 @@ impl SyndicrateService {
             .unwrap_or_else(|| validated_url.clone());
 
         let created = {
-            let store = self.lock_store()?;
-            store.create_feed(
-                CreateFeedInput {
-                    url: validated_url.clone(),
-                    title: fallback_title,
-                    description: None,
-                    site_url: None,
-                    feed_type: "rss".to_string(),
-                    tags,
-                    freshness_ttl_secs,
-                },
-                now,
-            )?
+            let validated_url = validated_url.clone();
+            self.run_store(move |store| {
+                store.create_feed(
+                    CreateFeedInput {
+                        url: validated_url,
+                        title: fallback_title,
+                        description: None,
+                        site_url: None,
+                        feed_type: "rss".to_string(),
+                        tags,
+                        freshness_ttl_secs,
+                    },
+                    now,
+                )
+            })
+            .await?
         };
 
         info!(
@@ -223,16 +236,22 @@ impl SyndicrateService {
         );
 
         if fetch_now {
+            let created_id = created.id;
             match self.refresh_feed_internal(&created).await {
                 Ok(_) => {
-                    let store = self.lock_store()?;
-                    return store
-                        .get_feed(created.id)?
-                        .ok_or_else(|| SyndicrateError::NotFound(format!("feed {}", created.id)));
+                    return self
+                        .run_store(move |store| {
+                            store.get_feed(created_id)?.ok_or_else(|| {
+                                SyndicrateError::NotFound(format!("feed {created_id}"))
+                            })
+                        })
+                        .await;
                 }
                 Err(err) => {
                     // Roll back subscription if initial validation fetch fails with SSRF or parse error.
-                    let _ = self.lock_store().map(|s| s.delete_feed(created.id));
+                    let _ = self
+                        .run_store(move |store| store.delete_feed(created_id))
+                        .await;
                     return Err(err);
                 }
             }
@@ -241,23 +260,31 @@ impl SyndicrateService {
         Ok(created)
     }
 
-    pub fn list_feeds(
+    pub async fn list_feeds(
         &self,
         tag: Option<&str>,
         feed_type: Option<&str>,
     ) -> Result<Vec<FeedRecord>> {
-        let store = self.lock_store()?;
-        store.list_feeds(tag, feed_type)
+        let tag = tag.map(str::to_string);
+        let feed_type = feed_type.map(str::to_string);
+        self.run_store(move |store| store.list_feeds(tag.as_deref(), feed_type.as_deref()))
+            .await
     }
 
-    pub fn get_feed(&self, feed_id: i64) -> Result<FeedRecord> {
-        let store = self.lock_store()?;
-        store
-            .get_feed(feed_id)?
-            .ok_or_else(|| SyndicrateError::NotFound(format!("feed {feed_id}")))
+    pub async fn get_feed(&self, feed_id: i64) -> Result<FeedRecord> {
+        self.run_store(move |store| {
+            store
+                .get_feed(feed_id)?
+                .ok_or_else(|| SyndicrateError::NotFound(format!("feed {feed_id}")))
+        })
+        .await
     }
 
-    pub fn update_feed(&self, feed_id: i64, mut patch: UpdateFeedPatch) -> Result<FeedRecord> {
+    pub async fn update_feed(
+        &self,
+        feed_id: i64,
+        mut patch: UpdateFeedPatch,
+    ) -> Result<FeedRecord> {
         patch.url = match patch.url {
             Some(u) => Some(self.validate_url_with_telemetry(&u)?),
             None => None,
@@ -271,13 +298,14 @@ impl SyndicrateService {
             .map(|t| t.trim().to_ascii_lowercase())
             .filter(|t| !t.is_empty());
         let now = self.now();
-        let store = self.lock_store()?;
-        store.update_feed(feed_id, patch, now)
+        self.run_store(move |store| store.update_feed(feed_id, patch, now))
+            .await
     }
 
-    pub fn delete_feed(&self, feed_id: i64) -> Result<bool> {
-        let store = self.lock_store()?;
-        let deleted = store.delete_feed(feed_id)?;
+    pub async fn delete_feed(&self, feed_id: i64) -> Result<bool> {
+        let deleted = self
+            .run_store(move |store| store.delete_feed(feed_id))
+            .await?;
         if deleted {
             info!(feed_id, "feed deleted");
         }
@@ -452,9 +480,9 @@ impl SyndicrateService {
         until: Option<i64>,
         force_refresh: bool,
     ) -> Result<ReadFeedResponse> {
-        self.maybe_evict_expired()?;
+        self.maybe_evict_expired().await?;
 
-        let feed = self.get_feed(feed_id)?;
+        let feed = self.get_feed(feed_id).await?;
         let now = self.now();
         let ttl = feed
             .freshness_ttl_secs
@@ -474,10 +502,11 @@ impl SyndicrateService {
                 Ok(RefreshOutcome::Updated) => (false, false, false),
                 Err(err) => {
                     // If we already have cached items, serve stale cache gracefully on transient network failure.
-                    let has_cached = {
-                        let store = self.lock_store()?;
-                        !store.list_items(feed_id, 1, 0, None, None)?.is_empty()
-                    };
+                    let has_cached = self
+                        .run_store(move |store| {
+                            Ok(!store.list_items(feed_id, 1, 0, None, None)?.is_empty())
+                        })
+                        .await?;
                     if has_cached {
                         warn!(
                             feed_id,
@@ -492,14 +521,15 @@ impl SyndicrateService {
             }
         };
 
-        let (updated_feed, items) = {
-            let store = self.lock_store()?;
-            let f = store
-                .get_feed(feed_id)?
-                .ok_or_else(|| SyndicrateError::NotFound(format!("feed {feed_id}")))?;
-            let items = store.list_items(feed_id, limit, offset, since, until)?;
-            (f, items)
-        };
+        let (updated_feed, items) = self
+            .run_store(move |store| {
+                let f = store
+                    .get_feed(feed_id)?
+                    .ok_or_else(|| SyndicrateError::NotFound(format!("feed {feed_id}")))?;
+                let items = store.list_items(feed_id, limit, offset, since, until)?;
+                Ok((f, items))
+            })
+            .await?;
 
         Ok(ReadFeedResponse {
             feed: updated_feed,
@@ -520,9 +550,9 @@ impl SyndicrateService {
         offset: usize,
         refresh_stale: bool,
     ) -> Result<DigestResponse> {
-        self.maybe_evict_expired()?;
+        self.maybe_evict_expired().await?;
 
-        let feeds = self.list_feeds(tag, None)?;
+        let feeds = self.list_feeds(tag, None).await?;
         let now = self.now();
         let mut feeds_refreshed = 0usize;
         let mut cache_hits = 0usize;
@@ -581,8 +611,11 @@ impl SyndicrateService {
         }
 
         let items = {
-            let store = self.lock_store()?;
-            store.list_digest(tag, since, until, limit, offset)?
+            let tag = tag.map(str::to_string);
+            self.run_store(move |store| {
+                store.list_digest(tag.as_deref(), since, until, limit, offset)
+            })
+            .await?
         };
 
         Ok(DigestResponse {
@@ -596,7 +629,7 @@ impl SyndicrateService {
 
     /// Full-text search across cached articles and podcast episodes.
     #[allow(clippy::too_many_arguments)]
-    pub fn search_items(
+    pub async fn search_items(
         &self,
         query: &str,
         feed_id: Option<i64>,
@@ -606,9 +639,13 @@ impl SyndicrateService {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<DigestItem>> {
-        self.maybe_evict_expired()?;
-        let store = self.lock_store()?;
-        store.search_items(query, feed_id, tag, since, until, limit, offset)
+        self.maybe_evict_expired().await?;
+        let query = query.to_string();
+        let tag = tag.map(str::to_string);
+        self.run_store(move |store| {
+            store.search_items(&query, feed_id, tag.as_deref(), since, until, limit, offset)
+        })
+        .await
     }
 
     /// Search for podcasts using PodcastIndex (default) with automatic fallback to Apple iTunes Search API.
@@ -625,7 +662,7 @@ impl SyndicrateService {
             ));
         }
 
-        self.maybe_evict_expired()?;
+        self.maybe_evict_expired().await?;
 
         let max_results = max_results.clamp(1, 50);
         let cache_key = hash_identifier(&format!(
@@ -638,8 +675,9 @@ impl SyndicrateService {
 
         if !force_refresh {
             let cached = {
-                let store = self.lock_store()?;
-                store.get_search_cache(&cache_key, min_cached_at)?
+                let cache_key = cache_key.clone();
+                self.run_store(move |store| store.get_search_cache(&cache_key, min_cached_at))
+                    .await?
             };
             if let Some((_provider, payload, _ts)) = cached {
                 if let Ok(resp) = serde_json::from_str::<PodcastSearchResponse>(&payload) {
@@ -657,8 +695,11 @@ impl SyndicrateService {
         self.telemetry.record_cache_miss();
         let resp = self.directory.search(trimmed, max_results).await?;
         if let Ok(serialized) = serde_json::to_string(&resp) {
-            let store = self.lock_store()?;
-            store.put_search_cache(&cache_key, &resp.provider, &serialized, now)?;
+            let provider = resp.provider.clone();
+            self.run_store(move |store| {
+                store.put_search_cache(&cache_key, &provider, &serialized, now)
+            })
+            .await?;
         }
 
         Ok(PodcastSearchToolResponse {
@@ -670,12 +711,11 @@ impl SyndicrateService {
     }
 
     /// Evict expired cache entries (retention window) or purge the entire cache.
-    pub fn purge_cache(&self, all: bool) -> Result<PurgeSummary> {
+    pub async fn purge_cache(&self, all: bool) -> Result<PurgeSummary> {
         let summary = if all {
-            let store = self.lock_store()?;
-            store.purge_all_cache()?
+            self.run_store(|store| store.purge_all_cache()).await?
         } else {
-            self.evict_expired_internal()?
+            self.evict_expired_internal().await?
         };
         if all {
             self.telemetry
@@ -685,22 +725,23 @@ impl SyndicrateService {
     }
 
     /// Run retention eviction on read paths at most once per `sweep_interval_secs`.
-    fn maybe_evict_expired(&self) -> Result<PurgeSummary> {
+    async fn maybe_evict_expired(&self) -> Result<PurgeSummary> {
         let now = self.now();
         let interval = self.config.sweep_interval_secs as i64;
         let last = self.last_sweep_at.load(Ordering::Relaxed);
         if last != i64::MIN && now.saturating_sub(last) < interval {
             return Ok(PurgeSummary::default());
         }
-        self.evict_expired_internal()
+        self.evict_expired_internal().await
     }
 
     /// Run scheduled retention eviction without clearing active feed subscriptions.
-    pub fn evict_expired_internal(&self) -> Result<PurgeSummary> {
+    pub async fn evict_expired_internal(&self) -> Result<PurgeSummary> {
         let now = self.now();
         let cutoff = now.saturating_sub(self.config.retention_secs());
-        let store = self.lock_store()?;
-        let summary = store.purge_expired(cutoff)?;
+        let summary = self
+            .run_store(move |store| store.purge_expired(cutoff))
+            .await?;
         self.last_sweep_at.store(now, Ordering::Relaxed);
         let total = (summary.items_deleted + summary.search_entries_deleted) as u64;
         if total > 0 {
@@ -714,11 +755,8 @@ impl SyndicrateService {
         Ok(summary)
     }
 
-    pub fn stats(&self) -> Result<TelemetrySnapshot> {
-        let counts = {
-            let store = self.lock_store()?;
-            store.counts()?
-        };
+    pub async fn stats(&self) -> Result<TelemetrySnapshot> {
+        let counts = self.run_store(|store| store.counts()).await?;
         Ok(self.telemetry.snapshot(Some(counts)))
     }
 
@@ -790,42 +828,36 @@ impl SyndicrateService {
             })
             .collect();
 
-        let store = match self.lock_store() {
-            Ok(s) => s,
-            Err(err) => {
-                warn!(feed_id = feed.id, error = %err, "store lock failed during podcastindex refresh");
-                return None;
-            }
-        };
-
+        let feed_id = feed.id;
         let new_title = if feed.title == feed.url {
-            lookup_meta.as_ref().and_then(|m| m.title.as_deref())
+            lookup_meta.as_ref().and_then(|m| m.title.clone())
         } else {
             None
         };
-        let description = lookup_meta.as_ref().and_then(|m| m.description.as_deref());
-        let site_url = lookup_meta.as_ref().and_then(|m| m.site_url.as_deref());
+        let description = lookup_meta.as_ref().and_then(|m| m.description.clone());
+        let site_url = lookup_meta.as_ref().and_then(|m| m.site_url.clone());
 
-        if let Err(err) = store.record_fetch_metadata(
-            feed.id,
-            now,
-            FetchMetadataUpdate {
-                title: new_title,
-                description,
-                site_url,
-                feed_type: Some("podcast"),
-                podcastindex_id: Some(podcastindex_id),
-                ..Default::default()
-            },
-        ) {
-            warn!(feed_id = feed.id, error = %err, "failed to record podcastindex feed metadata");
-            return None;
-        }
-
-        match store.upsert_items(feed.id, &new_items, now) {
+        match self
+            .run_store(move |store| {
+                store.record_fetch_metadata(
+                    feed_id,
+                    now,
+                    FetchMetadataUpdate {
+                        title: new_title.as_deref(),
+                        description: description.as_deref(),
+                        site_url: site_url.as_deref(),
+                        feed_type: Some("podcast"),
+                        podcastindex_id: Some(podcastindex_id),
+                        ..Default::default()
+                    },
+                )?;
+                store.upsert_items(feed_id, &new_items, now)
+            })
+            .await
+        {
             Ok(upserted) => {
                 debug!(
-                    feed_id = feed.id,
+                    feed_id,
                     podcastindex_id,
                     items = upserted,
                     "feed refreshed via podcastindex"
@@ -833,7 +865,11 @@ impl SyndicrateService {
                 Some(RefreshOutcome::Updated)
             }
             Err(err) => {
-                warn!(feed_id = feed.id, error = %err, "failed to upsert podcastindex episodes");
+                warn!(
+                    feed_id,
+                    error = %err,
+                    "failed to persist podcastindex feed refresh"
+                );
                 None
             }
         }
@@ -875,16 +911,19 @@ impl SyndicrateService {
                 last_modified,
             } => {
                 self.telemetry.record_conditional_304();
-                let store = self.lock_store()?;
-                store.record_fetch_metadata(
-                    feed.id,
-                    now,
-                    FetchMetadataUpdate {
-                        etag: etag.as_deref(),
-                        last_modified: last_modified.as_deref(),
-                        ..Default::default()
-                    },
-                )?;
+                let feed_id = feed.id;
+                self.run_store(move |store| {
+                    store.record_fetch_metadata(
+                        feed_id,
+                        now,
+                        FetchMetadataUpdate {
+                            etag: etag.as_deref(),
+                            last_modified: last_modified.as_deref(),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .await?;
                 debug!(feed_id = feed.id, "feed unchanged (HTTP 304)");
                 Ok(RefreshOutcome::NotModified)
             }
@@ -895,33 +934,37 @@ impl SyndicrateService {
                 final_url,
             } => {
                 let parsed = parse_feed(&body)?;
-                let store = self.lock_store()?;
+                let feed_id = feed.id;
                 // Only overwrite user-supplied title if the stored title is still the raw URL placeholder.
                 let new_title = if feed.title == feed.url {
-                    parsed.title.as_deref()
+                    parsed.title.clone()
                 } else {
                     None
                 };
                 let updated_url = if final_url != feed.url {
-                    Some(final_url.as_str())
+                    Some(final_url)
                 } else {
                     None
                 };
-                store.record_fetch_metadata(
-                    feed.id,
-                    now,
-                    FetchMetadataUpdate {
-                        etag: etag.as_deref(),
-                        last_modified: last_modified.as_deref(),
-                        title: new_title,
-                        description: parsed.description.as_deref(),
-                        site_url: parsed.site_url.as_deref(),
-                        feed_type: Some(&parsed.feed_type),
-                        podcastindex_id: None,
-                        final_url: updated_url,
-                    },
-                )?;
-                let upserted = store.upsert_items(feed.id, &parsed.items, now)?;
+                let upserted = self
+                    .run_store(move |store| {
+                        store.record_fetch_metadata(
+                            feed_id,
+                            now,
+                            FetchMetadataUpdate {
+                                etag: etag.as_deref(),
+                                last_modified: last_modified.as_deref(),
+                                title: new_title.as_deref(),
+                                description: parsed.description.as_deref(),
+                                site_url: parsed.site_url.as_deref(),
+                                feed_type: Some(&parsed.feed_type),
+                                podcastindex_id: None,
+                                final_url: updated_url.as_deref(),
+                            },
+                        )?;
+                        store.upsert_items(feed_id, &parsed.items, now)
+                    })
+                    .await?;
                 debug!(feed_id = feed.id, items = upserted, "feed refreshed");
                 Ok(RefreshOutcome::Updated)
             }
