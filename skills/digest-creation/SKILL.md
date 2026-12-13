@@ -19,6 +19,7 @@ Use `get_digest` to build a chronological digest of recent updates across all su
   "offset": 0,
   "refresh_stale": true,
   "include_summary": true,
+  "summary_max_chars": 280,
   "include_content": false
 }
 ```
@@ -30,7 +31,8 @@ Use `get_digest` to build a chronological digest of recent updates across all su
 - `limit`: Maximum items to return (default: `30`, max: `200`)
 - `offset`: Pagination offset (default: `0`)
 - `refresh_stale`: Refresh stale feeds concurrently before building the digest (default: `true`)
-- `include_summary`: Include item `summary` text (default: `true`)
+- `include_summary`: Include item `summary` text (default: `true`; set to `false` for fast headline-only scans)
+- `summary_max_chars`: Maximum characters per item summary in digest responses (default: `280`; set to `0` for the full stored summary up to 1000 chars). Ignored when `include_summary` is `false`
 - `include_content`: Include full `content_text` (default: `false`)
 
 Returned items include both numeric `published_at` and RFC3339 UTC `published_at_iso` timestamps.
@@ -58,10 +60,11 @@ Use the `tag` parameter to filter by tag:
 
 ## Controlling Content
 
-Use `include_summary` and `include_content` to control response size:
+Use `include_summary`, `summary_max_chars`, and `include_content` to control response size:
 
-- **Headline-only**: `include_summary: false, include_content: false`
-- **With summaries**: `include_summary: true, include_content: false` (default)
+- **Fast headline-only scan**: `include_summary: false, include_content: false`
+- **Compact summaries (default)**: `include_summary: true, summary_max_chars: 280, include_content: false` (caps summaries at 280 characters)
+- **Full stored summaries**: `include_summary: true, summary_max_chars: 0, include_content: false`
 - **With full content**: `include_summary: true, include_content: true`
 
 ## Best Practices
