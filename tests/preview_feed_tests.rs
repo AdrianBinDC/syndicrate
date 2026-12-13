@@ -400,3 +400,87 @@ async fn preview_feed_mcp_tool_wire_protocol_and_schema() {
     let _ = client.cancel().await;
     let _ = server_handle.await;
 }
+
+#[tokio::test]
+async fn spawn_blocking_parse_handles_valid_and_malformed_feeds() {
+    let origin_server = MockServer::start().await;
+    let apple_server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/valid.xml"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/rss+xml")
+                .set_body_string(SAMPLE_RSS),
+        )
+        .mount(&origin_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/malformed.xml"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/xml")
+                .set_body_string("<rss><channel><title>broken"),
+        )
+        .mount(&origin_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(1_797_000_000));
+    let (service, _tel) = build_service(None, apple_server.uri(), false, clock);
+
+    let valid_url = format!("{}/valid.xml", origin_server.uri());
+    let malformed_url = format!("{}/malformed.xml", origin_server.uri());
+
+    // preview_feed: valid succeeds, malformed returns SyndicrateError::Parse
+    let preview_ok = service
+        .preview_feed(&valid_url, 5, None, None, false)
+        .await
+        .expect("valid feed preview should succeed");
+    assert_eq!(preview_ok.items.len(), 2);
+
+    let preview_err = service
+        .preview_feed(&malformed_url, 5, None, None, false)
+        .await
+        .expect_err("malformed feed preview should fail");
+    assert!(
+        matches!(preview_err, SyndicrateError::Parse(_)),
+        "expected SyndicrateError::Parse, got {preview_err:?}"
+    );
+
+    // read_feed (via create_feed + refresh_feed_internal): valid succeeds, malformed returns Parse
+    let created_valid = service
+        .create_feed(
+            valid_url,
+            Some("Valid Feed".to_string()),
+            vec![],
+            None,
+            false,
+        )
+        .await
+        .expect("creating valid feed should succeed");
+    let read_ok = service
+        .read_feed(created_valid.id, 5, 0, None, None, true)
+        .await
+        .expect("reading valid feed should succeed");
+    assert_eq!(read_ok.items.len(), 2);
+
+    let created_malformed = service
+        .create_feed(
+            malformed_url,
+            Some("Malformed Feed".to_string()),
+            vec![],
+            None,
+            false,
+        )
+        .await
+        .expect("creating malformed feed subscription should succeed");
+    let read_err = service
+        .read_feed(created_malformed.id, 5, 0, None, None, true)
+        .await
+        .expect_err("refreshing malformed feed should fail");
+    assert!(
+        matches!(read_err, SyndicrateError::Parse(_)),
+        "expected SyndicrateError::Parse, got {read_err:?}"
+    );
+}

@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -24,6 +24,7 @@ use crate::telemetry::{Telemetry, TelemetrySnapshot};
 
 const MAX_CONCURRENT_DIGEST_REFRESHES: usize = 8;
 const PODCASTINDEX_INCREMENTAL_OVERLAP_SECS: i64 = 86_400;
+const SLOW_REFRESH_WARN_MS: u64 = 1_500;
 
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
@@ -428,7 +429,9 @@ impl SyndicrateService {
             ));
         };
 
-        let parsed = parse_feed(&body)?;
+        let parsed = tokio::task::spawn_blocking(move || parse_feed(&body))
+            .await
+            .map_err(|err| SyndicrateError::Parse(format!("feed parser task failed: {err}")))??;
         let mut items: Vec<PreviewItem> = parsed
             .items
             .into_iter()
@@ -647,6 +650,15 @@ impl SyndicrateService {
             .await?
         };
 
+        info!(
+            feeds_checked = feeds.len(),
+            feeds_refreshed,
+            cache_hits,
+            refresh_errors,
+            items_returned = items.len(),
+            "built feed digest"
+        );
+
         Ok(DigestResponse {
             feeds_checked: feeds.len(),
             feeds_refreshed,
@@ -799,6 +811,8 @@ impl SyndicrateService {
             return None;
         }
 
+        let total_start = Instant::now();
+        let fetch_start = Instant::now();
         let (podcastindex_id, lookup_meta) = if let Some(pi_id) = feed.podcastindex_id {
             (pi_id, None)
         } else {
@@ -835,6 +849,8 @@ impl SyndicrateService {
                 return None;
             }
         };
+        let fetch_ms = fetch_start.elapsed().as_millis() as u64;
+        let parse_ms = 0u64;
 
         let now = self.now();
         let new_items: Vec<NewItem> = episodes
@@ -867,6 +883,7 @@ impl SyndicrateService {
         let description = lookup_meta.as_ref().and_then(|m| m.description.clone());
         let site_url = lookup_meta.as_ref().and_then(|m| m.site_url.clone());
 
+        let store_start = Instant::now();
         match self
             .run_store(move |store| {
                 store.record_fetch_metadata(
@@ -886,12 +903,34 @@ impl SyndicrateService {
             .await
         {
             Ok(upserted) => {
-                debug!(
-                    feed_id,
-                    podcastindex_id,
-                    items = upserted,
-                    "feed refreshed via podcastindex"
-                );
+                let store_ms = store_start.elapsed().as_millis() as u64;
+                let total_ms = total_start.elapsed().as_millis() as u64;
+                let provider = "podcastindex";
+                if total_ms >= SLOW_REFRESH_WARN_MS {
+                    warn!(
+                        feed_id,
+                        provider,
+                        podcastindex_id,
+                        fetch_ms,
+                        parse_ms,
+                        store_ms,
+                        total_ms,
+                        items = upserted,
+                        "slow feed refresh"
+                    );
+                } else {
+                    debug!(
+                        feed_id,
+                        provider,
+                        podcastindex_id,
+                        fetch_ms,
+                        parse_ms,
+                        store_ms,
+                        total_ms,
+                        items = upserted,
+                        "feed refreshed via podcastindex"
+                    );
+                }
                 Some(RefreshOutcome::Updated)
             }
             Err(err) => {
@@ -913,6 +952,8 @@ impl SyndicrateService {
         }
 
         self.telemetry.record_provider_call("direct");
+        let total_start = Instant::now();
+        let fetch_start = Instant::now();
 
         let outcome = match self
             .fetcher
@@ -933,6 +974,8 @@ impl SyndicrateService {
                 return Err(err);
             }
         };
+        let fetch_ms = fetch_start.elapsed().as_millis() as u64;
+        let provider = "direct";
 
         let now = self.now();
         match outcome {
@@ -941,6 +984,8 @@ impl SyndicrateService {
                 last_modified,
             } => {
                 self.telemetry.record_conditional_304();
+                let parse_ms = 0u64;
+                let store_start = Instant::now();
                 let feed_id = feed.id;
                 self.run_store(move |store| {
                     store.record_fetch_metadata(
@@ -954,7 +999,24 @@ impl SyndicrateService {
                     )
                 })
                 .await?;
-                debug!(feed_id = feed.id, "feed unchanged (HTTP 304)");
+                let store_ms = store_start.elapsed().as_millis() as u64;
+                let total_ms = total_start.elapsed().as_millis() as u64;
+                if total_ms >= SLOW_REFRESH_WARN_MS {
+                    warn!(
+                        feed_id = feed.id,
+                        provider, fetch_ms, parse_ms, store_ms, total_ms, "slow feed refresh"
+                    );
+                } else {
+                    debug!(
+                        feed_id = feed.id,
+                        provider,
+                        fetch_ms,
+                        parse_ms,
+                        store_ms,
+                        total_ms,
+                        "feed unchanged (HTTP 304)"
+                    );
+                }
                 Ok(RefreshOutcome::NotModified)
             }
             FeedFetchOutcome::Fetched {
@@ -963,7 +1025,13 @@ impl SyndicrateService {
                 last_modified,
                 final_url,
             } => {
-                let parsed = parse_feed(&body)?;
+                let parse_start = Instant::now();
+                let parsed = tokio::task::spawn_blocking(move || parse_feed(&body))
+                    .await
+                    .map_err(|err| {
+                        SyndicrateError::Parse(format!("feed parser task failed: {err}"))
+                    })??;
+                let parse_ms = parse_start.elapsed().as_millis() as u64;
                 let feed_id = feed.id;
                 // Only overwrite user-supplied title if the stored title is still the raw URL placeholder.
                 let new_title = if feed.title == feed.url {
@@ -976,6 +1044,7 @@ impl SyndicrateService {
                 } else {
                     None
                 };
+                let store_start = Instant::now();
                 let upserted = self
                     .run_store(move |store| {
                         store.record_fetch_metadata(
@@ -995,7 +1064,31 @@ impl SyndicrateService {
                         store.upsert_items(feed_id, &parsed.items, now)
                     })
                     .await?;
-                debug!(feed_id = feed.id, items = upserted, "feed refreshed");
+                let store_ms = store_start.elapsed().as_millis() as u64;
+                let total_ms = total_start.elapsed().as_millis() as u64;
+                if total_ms >= SLOW_REFRESH_WARN_MS {
+                    warn!(
+                        feed_id = feed.id,
+                        provider,
+                        fetch_ms,
+                        parse_ms,
+                        store_ms,
+                        total_ms,
+                        items = upserted,
+                        "slow feed refresh"
+                    );
+                } else {
+                    debug!(
+                        feed_id = feed.id,
+                        provider,
+                        fetch_ms,
+                        parse_ms,
+                        store_ms,
+                        total_ms,
+                        items = upserted,
+                        "feed refreshed"
+                    );
+                }
                 Ok(RefreshOutcome::Updated)
             }
         }
