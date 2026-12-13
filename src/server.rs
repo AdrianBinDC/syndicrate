@@ -1,12 +1,15 @@
+use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, ContentBlock, Implementation, ListResourceTemplatesResult, ListResourcesResult,
-    PaginatedRequestParams, ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult,
-    Resource, ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig,
+    CallToolResult, ContentBlock, GetSkillRequestParams, GetSkillResult, Implementation,
+    ListResourceTemplatesResult, ListResourcesResult, ListSkillsResult, PaginatedRequestParams,
+    ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult, ReadResourceRequestParams,
+    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate,
+    ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
 use rmcp::{tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler};
@@ -17,6 +20,7 @@ use tracing::info;
 
 use crate::error::{Result as AppResult, SyndicrateError};
 use crate::service::SyndicrateService;
+use crate::skills::SkillRegistry;
 use crate::store::UpdateFeedPatch;
 
 const SERVER_INSTRUCTIONS: &str = "\
@@ -298,19 +302,29 @@ fn to_json_tool_result<T: Serialize>(
 #[derive(Clone)]
 pub struct SyndicrateServer {
     service: SyndicrateService,
+    skills: Arc<SkillRegistry>,
     tool_router: ToolRouter<Self>,
 }
 
 impl SyndicrateServer {
     pub fn new(service: SyndicrateService) -> Self {
+        Self::with_skills(service, Arc::new(SkillRegistry::builtin()))
+    }
+
+    pub fn with_skills(service: SyndicrateService, skills: Arc<SkillRegistry>) -> Self {
         Self {
             service,
+            skills,
             tool_router: Self::tool_router(),
         }
     }
 
     pub fn service(&self) -> &SyndicrateService {
         &self.service
+    }
+
+    pub fn skills(&self) -> &SkillRegistry {
+        &self.skills
     }
 
     async fn tracked<F, Fut, T>(
@@ -645,6 +659,7 @@ impl ServerHandler for SyndicrateServer {
         let capabilities = ServerCapabilities::builder()
             .enable_tools()
             .enable_resources()
+            .enable_skills_with_directory_read()
             .build();
         let server_info = Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
             .with_title("syndicrate")
@@ -652,6 +667,30 @@ impl ServerHandler for SyndicrateServer {
         let mut config = ServerConfig::new(capabilities).with_server_info(server_info);
         config.instructions = Some(SERVER_INSTRUCTIONS.to_string());
         config
+    }
+
+    async fn list_skills(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListSkillsResult, ErrorData> {
+        Ok(self.skills.list_skills())
+    }
+
+    async fn get_skill(
+        &self,
+        request: GetSkillRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<GetSkillResult, ErrorData> {
+        self.skills.get_skill(&request.uri)
+    }
+
+    async fn read_resource_directory(
+        &self,
+        request: ReadResourceDirectoryRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ReadResourceDirectoryResult, ErrorData> {
+        self.skills.read_resource_directory(&request.uri)
     }
 
     async fn list_resources(
@@ -684,6 +723,8 @@ impl ServerHandler for SyndicrateServer {
             }
         }
 
+        resources.extend(self.skills.resources());
+
         Ok(ListResourcesResult::with_all_items(resources))
     }
 
@@ -707,6 +748,14 @@ impl ServerHandler for SyndicrateServer {
         _context: RequestContext<RoleServer>,
     ) -> std::result::Result<ReadResourceResponse, ErrorData> {
         let uri = request.uri.as_str();
+
+        if uri.starts_with("skill://") {
+            let result = self.skills.read_resource(uri).ok_or_else(|| {
+                ErrorData::resource_not_found(format!("unknown skill resource URI '{uri}'"), None)
+            })?;
+            return Ok(ReadResourceResponse::Complete(result));
+        }
+
         let payload = if uri == "rss://feeds" {
             let feeds = self.service.list_feeds(None, None)?;
             serde_json::to_string(&json!({ "count": feeds.len(), "feeds": feeds }))
