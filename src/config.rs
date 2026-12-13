@@ -1,6 +1,8 @@
 use std::env;
 use std::path::PathBuf;
 
+use crate::error::{Result, SyndicrateError};
+
 /// Runtime configuration loaded from environment variables (and `.env` via `dotenvy`).
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -36,6 +38,8 @@ pub struct Config {
     pub log_format: String,
     /// Optional directory path from which to load skills instead of the built-in defaults.
     pub skills_dir: Option<PathBuf>,
+    /// Optional bearer token protecting the Streamable HTTP `/mcp` endpoint.
+    pub http_auth_token: Option<String>,
 }
 
 impl Default for Config {
@@ -60,15 +64,26 @@ impl Default for Config {
             otlp_export_interval_secs: 60,
             log_format: "compact".to_string(),
             skills_dir: None,
+            http_auth_token: None,
         }
     }
 }
 
 impl Config {
     /// Load configuration from environment variables with sensible defaults.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a configured `*_FILE` secret cannot be read or is empty.
     pub fn from_env() -> Self {
+        Self::try_from_env().unwrap_or_else(|err| panic!("invalid configuration: {err}"))
+    }
+
+    /// Load configuration from environment variables, returning an error if a `*_FILE` secret
+    /// is unreadable or empty.
+    pub fn try_from_env() -> Result<Self> {
         let defaults = Self::default();
-        Self {
+        Ok(Self {
             db_path: env::var_os("SYNDICRATE_DB_PATH")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from)
@@ -84,8 +99,14 @@ impl Config {
                 defaults.sweep_interval_secs,
             )
             .max(60),
-            podcastindex_api_key: non_empty_env("PODCASTINDEX_API_KEY"),
-            podcastindex_api_secret: non_empty_env("PODCASTINDEX_API_SECRET"),
+            podcastindex_api_key: secret_from_env_or_file(
+                "PODCASTINDEX_API_KEY",
+                "PODCASTINDEX_API_KEY_FILE",
+            )?,
+            podcastindex_api_secret: secret_from_env_or_file(
+                "PODCASTINDEX_API_SECRET",
+                "PODCASTINDEX_API_SECRET_FILE",
+            )?,
             podcastindex_base_url: non_empty_env("SYNDICRATE_PODCASTINDEX_BASE_URL")
                 .unwrap_or(defaults.podcastindex_base_url),
             apple_base_url: non_empty_env("SYNDICRATE_APPLE_BASE_URL")
@@ -114,7 +135,11 @@ impl Config {
             skills_dir: env::var_os("SYNDICRATE_SKILLS_DIR")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
-        }
+            http_auth_token: secret_from_env_or_file(
+                "SYNDICRATE_HTTP_TOKEN",
+                "SYNDICRATE_HTTP_TOKEN_FILE",
+            )?,
+        })
     }
 
     pub fn retention_secs(&self) -> i64 {
@@ -124,6 +149,40 @@ impl Config {
     pub fn has_podcastindex_creds(&self) -> bool {
         self.podcastindex_api_key.is_some() && self.podcastindex_api_secret.is_some()
     }
+}
+
+fn resolve_secret_value(
+    direct_value: Option<String>,
+    file_path: Option<PathBuf>,
+    file_var_name: &str,
+) -> Result<Option<String>> {
+    if let Some(path) = file_path {
+        let contents = std::fs::read_to_string(&path).map_err(|err| {
+            SyndicrateError::InvalidInput(format!(
+                "failed to read secret file from {file_var_name} ({}): {err}",
+                path.display()
+            ))
+        })?;
+        let trimmed = contents.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(SyndicrateError::InvalidInput(format!(
+                "secret file from {file_var_name} ({}) is empty",
+                path.display()
+            )));
+        }
+        return Ok(Some(trimmed));
+    }
+    Ok(direct_value
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
+
+fn secret_from_env_or_file(var: &str, file_var: &str) -> Result<Option<String>> {
+    let file_path = env::var_os(file_var)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let direct_value = non_empty_env(var);
+    resolve_secret_value(direct_value, file_path, file_var)
 }
 
 fn non_empty_env(name: &str) -> Option<String> {
@@ -153,5 +212,53 @@ mod tests {
         assert!(cfg.otlp_endpoint.is_none());
         assert!(!cfg.has_podcastindex_creds());
         assert!(cfg.skills_dir.is_none());
+        assert!(cfg.http_auth_token.is_none());
+    }
+
+    #[test]
+    fn resolve_secret_trims_file_and_takes_precedence() {
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut tmp, b"  my-secret-value\n").unwrap();
+
+        let got = resolve_secret_value(
+            Some("fallback-secret".into()),
+            Some(tmp.path().to_path_buf()),
+            "TEST_SECRET_FILE",
+        )
+        .unwrap();
+        assert_eq!(got.as_deref(), Some("my-secret-value"));
+    }
+
+    #[test]
+    fn resolve_secret_fails_closed_on_missing_or_empty_file() {
+        let missing = PathBuf::from("/nonexistent/path/to/syndicrate-secret-file");
+        let missing_err =
+            resolve_secret_value(Some("fallback".into()), Some(missing), "TEST_SECRET_FILE")
+                .unwrap_err();
+        assert!(matches!(missing_err, SyndicrateError::InvalidInput(_)));
+        assert!(!missing_err.to_string().contains("fallback"));
+
+        let mut empty = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut empty, b"   \n\t ").unwrap();
+        let empty_err = resolve_secret_value(
+            Some("fallback".into()),
+            Some(empty.path().to_path_buf()),
+            "TEST_SECRET_FILE",
+        )
+        .unwrap_err();
+        assert!(matches!(empty_err, SyndicrateError::InvalidInput(_)));
+    }
+
+    #[test]
+    fn resolve_secret_falls_back_to_direct_value_when_file_none() {
+        let got = resolve_secret_value(Some("  direct-token \n".into()), None, "TEST_SECRET_FILE")
+            .unwrap();
+        assert_eq!(got.as_deref(), Some("direct-token"));
+
+        let empty = resolve_secret_value(Some("   ".into()), None, "TEST_SECRET_FILE").unwrap();
+        assert!(empty.is_none());
+
+        let none = resolve_secret_value(None, None, "TEST_SECRET_FILE").unwrap();
+        assert!(none.is_none());
     }
 }

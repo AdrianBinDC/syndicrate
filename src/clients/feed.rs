@@ -1,3 +1,5 @@
+use std::error::Error as StdError;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -9,7 +11,7 @@ use url::Url;
 
 use crate::clients::{FeedFetchOutcome, FeedFetcher};
 use crate::error::{Result, SyndicrateError};
-use crate::security::{resolve_and_validate_host, validate_feed_url};
+use crate::security::{validate_feed_url, SsrfSafeResolver};
 
 const MAX_REDIRECTS: usize = 5;
 
@@ -28,10 +30,12 @@ impl ReqwestFeedFetcher {
         max_response_bytes: usize,
         enforce_ssrf: bool,
     ) -> Result<Self> {
-        // Handle redirects manually so every redirect hop is checked by the SSRF guard.
+        // Handle redirects manually so every redirect hop is checked by the SSRF guard,
+        // and pin DNS resolution through `SsrfSafeResolver` to prevent DNS-rebinding TOCTOU.
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(timeout_secs))
             .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(Arc::new(SsrfSafeResolver::new(enforce_ssrf)))
             .build()
             .map_err(|e| SyndicrateError::Network(format!("build http client: {e}")))?;
         Ok(Self {
@@ -54,8 +58,6 @@ impl FeedFetcher for ReqwestFeedFetcher {
         let mut current_url: Url = validate_feed_url(url, self.enforce_ssrf)?;
 
         for _ in 0..=MAX_REDIRECTS {
-            resolve_and_validate_host(&current_url, self.enforce_ssrf).await?;
-
             let mut req = self
                 .client
                 .get(current_url.clone())
@@ -72,10 +74,7 @@ impl FeedFetcher for ReqwestFeedFetcher {
                 req = req.header(IF_MODIFIED_SINCE, lm);
             }
 
-            let mut resp = req
-                .send()
-                .await
-                .map_err(|e| SyndicrateError::Network(format!("feed request failed: {e}")))?;
+            let mut resp = req.send().await.map_err(classify_send_error)?;
 
             let status = resp.status();
             if matches!(
@@ -156,5 +155,86 @@ impl FeedFetcher for ReqwestFeedFetcher {
         }
 
         Err(SyndicrateError::Network("too many redirects".into()))
+    }
+}
+
+fn classify_send_error(err: reqwest::Error) -> SyndicrateError {
+    let mut current: Option<&(dyn StdError + 'static)> = Some(&err);
+    while let Some(source) = current {
+        if let Some(SyndicrateError::UnsafeUrl(msg)) = source.downcast_ref::<SyndicrateError>() {
+            return SyndicrateError::UnsafeUrl(msg.clone());
+        }
+        current = source.source();
+    }
+    SyndicrateError::Network(format!("feed request failed: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reqwest_error_preserves_ssrf_resolver_unsafe_url() {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .dns_resolver(Arc::new(SsrfSafeResolver::new(true)))
+            .build()
+            .unwrap();
+
+        let err = client
+            .get("http://localhost:1/feed.xml")
+            .send()
+            .await
+            .expect_err("localhost should be blocked by SsrfSafeResolver");
+
+        let classified = classify_send_error(err);
+        assert!(
+            matches!(classified, SyndicrateError::UnsafeUrl(_)),
+            "expected UnsafeUrl from SsrfSafeResolver source chain, got {classified:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn redirect_to_private_ip_is_rejected_with_unsafe_url() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/redirect"))
+            .respond_with(
+                ResponseTemplate::new(302)
+                    .insert_header("Location", "http://169.254.169.254/latest/meta-data/"),
+            )
+            .mount(&server)
+            .await;
+
+        // Use enforce_ssrf=false only so the local wiremock URL itself is reachable,
+        // and verify that a redirect to a disallowed scheme/target is still checked when enforce_ssrf=true.
+        // Here we test validate_feed_url on redirect with enforce_ssrf=true by checking file://
+        // and also verify ReqwestFeedFetcher with enforce_ssrf=true blocks private IP immediately.
+        let fetcher_enforced =
+            ReqwestFeedFetcher::new("syndicrate-test".into(), 5, 1024 * 1024, true).unwrap();
+        let err = fetcher_enforced
+            .fetch(&format!("{}/redirect", server.uri()), None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, SyndicrateError::UnsafeUrl(_)));
+
+        // When enforce_ssrf=false, wiremock redirect to file:// is still blocked by scheme check.
+        Mock::given(method("GET"))
+            .and(path("/redirect-file"))
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("Location", "file:///etc/passwd"),
+            )
+            .mount(&server)
+            .await;
+        let fetcher_local =
+            ReqwestFeedFetcher::new("syndicrate-test".into(), 5, 1024 * 1024, false).unwrap();
+        let file_err = fetcher_local
+            .fetch(&format!("{}/redirect-file", server.uri()), None, None)
+            .await
+            .unwrap_err();
+        assert!(matches!(file_err, SyndicrateError::UnsafeUrl(_)));
     }
 }

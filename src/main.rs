@@ -39,7 +39,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Load `.env` if present (does not override already-set environment variables).
     let _ = dotenvy::dotenv();
 
-    let config = Config::from_env();
+    let config = Config::try_from_env()?;
     init_logging(&config.log_format);
 
     let cli = Cli::parse();
@@ -156,7 +156,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let server = SyndicrateServer::with_skills(service, skills);
 
     if use_http {
-        run_http(&cli.bind, server).await?;
+        run_http(&cli.bind, server, config.http_auth_token.clone()).await?;
     } else {
         info!("syndicrate stdio MCP transport starting");
         let running = server.serve(rmcp::transport::stdio()).await?;

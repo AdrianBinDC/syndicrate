@@ -34,11 +34,15 @@ All settings are loaded from environment variables (and `.env` via `dotenvy`; ex
 | Variable | Default | Purpose |
 |---|---|---|
 | `PODCASTINDEX_API_KEY` | *(unset)* | Optional PodcastIndex.org API key (falls back to Apple if unset) |
+| `PODCASTINDEX_API_KEY_FILE` | *(unset)* | Optional path to a file containing the PodcastIndex API key (takes precedence over `PODCASTINDEX_API_KEY`) |
 | `PODCASTINDEX_API_SECRET` | *(unset)* | Optional PodcastIndex.org API secret |
+| `PODCASTINDEX_API_SECRET_FILE` | *(unset)* | Optional path to a file containing the PodcastIndex API secret (takes precedence over `PODCASTINDEX_API_SECRET`) |
 | `SYNDICRATE_DB_PATH` | `./syndicrate.db` (`/data/syndicrate.db` in Docker) | Path to the SQLite database file |
 | `SYNDICRATE_TRANSPORT` | `stdio` | Default transport (`stdio` or `http`); overridden by `--stdio` / `--http` CLI flags |
 | `SYNDICRATE_BIND` | `127.0.0.1:8088` (`0.0.0.0:8088` in Docker) | Bind address for Streamable HTTP mode (also `--bind`) |
 | `SYNDICRATE_HOST_PORT` | `8088` | Host loopback port published by `docker-compose.yml` (`127.0.0.1:<port>`) |
+| `SYNDICRATE_HTTP_TOKEN` | *(unset)* | Optional bearer token protecting `/mcp` in Streamable HTTP mode (`/health` remains unauthenticated) |
+| `SYNDICRATE_HTTP_TOKEN_FILE` | *(unset)* | Optional path to a file containing the HTTP bearer token (takes precedence over `SYNDICRATE_HTTP_TOKEN`) |
 | `SYNDICRATE_FRESHNESS_TTL_SECS` | `1800` | Seconds a cached feed is treated as fresh before issuing a conditional GET |
 | `SYNDICRATE_RETENTION_DAYS` | `30` | Days cached items and search responses are retained before eviction (min `1`) |
 | `SYNDICRATE_SWEEP_INTERVAL_SECS` | `3600` | Background cache eviction sweep interval in seconds (min `60`) |
