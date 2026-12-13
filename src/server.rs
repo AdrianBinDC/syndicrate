@@ -442,6 +442,7 @@ impl SyndicrateServer {
 impl SyndicrateServer {
     #[tool(
         name = "create_feed",
+        title = "Create Feed Subscription",
         description = "Subscribe to an RSS, Atom, JSON Feed, or podcast URL with optional tags and custom freshness TTL. Validates URL against SSRF rules and optionally fetches initial items immediately.",
         annotations(
             read_only_hint = false,
@@ -470,6 +471,7 @@ impl SyndicrateServer {
 
     #[tool(
         name = "list_feeds",
+        title = "List Subscribed Feeds",
         description = "List subscribed RSS, Atom, JSON, and podcast feeds, optionally filtered by tag or feed_type.",
         annotations(
             read_only_hint = true,
@@ -497,6 +499,7 @@ impl SyndicrateServer {
 
     #[tool(
         name = "get_feed",
+        title = "Get Feed Details",
         description = "Get full subscription metadata and cache state for a single feed by ID.",
         annotations(
             read_only_hint = true,
@@ -517,6 +520,7 @@ impl SyndicrateServer {
 
     #[tool(
         name = "update_feed",
+        title = "Update Feed Subscription",
         description = "Update a subscribed feed's title, URL, description, type, tags, or per-feed freshness TTL.",
         annotations(
             read_only_hint = false,
@@ -552,6 +556,7 @@ impl SyndicrateServer {
 
     #[tool(
         name = "delete_feed",
+        title = "Delete Feed Subscription",
         description = "Unsubscribe from a feed and remove its cached items and search index entries.",
         annotations(
             read_only_hint = false,
@@ -579,6 +584,7 @@ impl SyndicrateServer {
 
     #[tool(
         name = "preview_feed",
+        title = "Preview Feed URL",
         description = "Preview an RSS, Atom, JSON Feed, or podcast URL (metadata + latest items/episodes) without subscribing or writing to SQLite. Validates URL against SSRF rules, uses PodcastIndex when indexed (including Podcasting 2.0 metadata) with direct-HTTP fallback, includes RFC3339 published_at_iso timestamps, and omits full content_text by default; set include_content=true to include it or include_summary=false for headline-only output.",
         annotations(
             read_only_hint = true,
@@ -612,6 +618,7 @@ impl SyndicrateServer {
 
     #[tool(
         name = "read_feed",
+        title = "Read Feed Items",
         description = "Read paginated items/episodes from a subscribed feed. Prefers local SQLite cache within freshness TTL, uses conditional ETag/Last-Modified (304) when refreshing, includes RFC3339 published_at_iso timestamps, and omits full content_text by default; set include_content=true to include it or include_summary=false for headline-only output.",
         annotations(
             read_only_hint = true,
@@ -657,6 +664,7 @@ impl SyndicrateServer {
 
     #[tool(
         name = "get_digest",
+        title = "Get Feed Digest",
         description = "Build a chronological digest of recent articles and podcast episodes across all feeds or a specific tag (default window: last 7d). Includes RFC3339 published_at_iso timestamps and omits full content_text by default for compact payloads; set include_content=true to include it or include_summary=false for headline-only output.",
         annotations(
             read_only_hint = true,
@@ -703,6 +711,7 @@ impl SyndicrateServer {
 
     #[tool(
         name = "search_items",
+        title = "Search Cached Items",
         description = "Full-text search (SQLite FTS5) across cached articles and podcast episodes, optionally filtered by feed_id, tag, or since/until timestamps. Includes RFC3339 published_at_iso timestamps and always searches full content_text while omitting it from returned items by default; set include_content=true to include it or include_summary=false for headline-only output.",
         annotations(
             read_only_hint = true,
@@ -752,6 +761,7 @@ impl SyndicrateServer {
 
     #[tool(
         name = "search_podcasts",
+        title = "Search Podcasts",
         description = "Search for podcasts using PodcastIndex.org API by default, with automatic fallback to Apple iTunes Search API if credentials are absent or PodcastIndex is unavailable. Results are cached locally.",
         annotations(
             read_only_hint = true,
@@ -774,6 +784,7 @@ impl SyndicrateServer {
 
     #[tool(
         name = "purge_cache",
+        title = "Purge Local Cache",
         description = "Evict expired cache entries older than the configured retention window (default 30 days), or when all=true clear all cached items, search responses, and per-feed ETag/Last-Modified validators so subsequent fetches repopulate items instead of returning 304 Not Modified. Never deletes feed subscriptions.",
         annotations(
             read_only_hint = false,
@@ -794,6 +805,7 @@ impl SyndicrateServer {
 
     #[tool(
         name = "get_stats",
+        title = "Get Telemetry Stats",
         description = "Return privacy-preserving aggregate telemetry (cache hit ratio, 304 savings, provider breakdown, tool latencies, store counts) with zero URLs, titles, queries, or secrets.",
         annotations(
             read_only_hint = true,
@@ -809,6 +821,7 @@ impl SyndicrateServer {
 
     #[tool(
         name = "load_skill",
+        title = "Load Workflow Skill",
         description = "List available syndicrate workflow skills (when called with no arguments) or load a skill's full Markdown instructions and resource manifest by short name (e.g. \"podcast-discovery\") or skill:// URI. Read-only bridge over the MCP Skills extension for tool-only clients.",
         annotations(
             read_only_hint = true,

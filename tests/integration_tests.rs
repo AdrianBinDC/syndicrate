@@ -1588,6 +1588,14 @@ async fn mcp_tools_have_correct_annotations() {
             .find(|t| t.name.as_ref() == name)
             .unwrap_or_else(|| panic!("missing tool {name}"));
 
+        assert!(
+            tool.title
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|t| !t.is_empty()),
+            "tool {name} missing non-empty title"
+        );
+
         let annotations = tool
             .annotations
             .as_ref()
