@@ -797,6 +797,8 @@ async fn mcp_server_capabilities_resources_and_http_health_work() {
     assert_eq!(info.server_info.version, env!("CARGO_PKG_VERSION"));
     assert!(info.capabilities.tools.is_some());
     assert!(info.capabilities.resources.is_some());
+    assert!(info.capabilities.supports_skills());
+    assert!(info.capabilities.supports_directory_read());
     assert!(info.instructions.as_deref().unwrap().contains("syndicrate"));
 
     // Test Streamable HTTP /health endpoint

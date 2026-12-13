@@ -20,8 +20,9 @@ reqwest = { version = "0.12", default-features = false, features = [
   "brotli",
   "deflate",
 ] }
-rmcp = { version = "3.8", features = [
+rmcp = { version = "3.12", features = [
   "server",
+  "skills-fs",
   "transport-io",
   "transport-streamable-http-server",
 ] }
@@ -52,7 +53,7 @@ url = "2"
 
 [dev-dependencies]
 http = "1"
-rmcp = { version = "3.8", features = ["client", "transport-async-rw"] }
+rmcp = { version = "3.12", features = ["client", "transport-async-rw"] }
 tempfile = "3"
 tower = "0.5"
 wiremock = "0.6"

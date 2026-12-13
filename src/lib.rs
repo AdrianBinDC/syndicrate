@@ -6,5 +6,6 @@ pub mod parser;
 pub mod security;
 pub mod server;
 pub mod service;
+pub mod skills;
 pub mod store;
 pub mod telemetry;

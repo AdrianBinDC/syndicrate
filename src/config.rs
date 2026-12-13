@@ -34,6 +34,8 @@ pub struct Config {
     pub otlp_export_interval_secs: u64,
     /// Log format: "compact" or "json".
     pub log_format: String,
+    /// Optional directory path from which to load skills instead of the built-in defaults.
+    pub skills_dir: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -57,6 +59,7 @@ impl Default for Config {
             otlp_endpoint: None,
             otlp_export_interval_secs: 60,
             log_format: "compact".to_string(),
+            skills_dir: None,
         }
     }
 }
@@ -108,6 +111,9 @@ impl Config {
             )
             .max(10),
             log_format: non_empty_env("SYNDICRATE_LOG_FORMAT").unwrap_or(defaults.log_format),
+            skills_dir: env::var_os("SYNDICRATE_SKILLS_DIR")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from),
         }
     }
 
@@ -146,5 +152,6 @@ mod tests {
         assert!(cfg.enforce_ssrf_guard);
         assert!(cfg.otlp_endpoint.is_none());
         assert!(!cfg.has_podcastindex_creds());
+        assert!(cfg.skills_dir.is_none());
     }
 }

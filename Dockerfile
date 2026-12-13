@@ -6,6 +6,7 @@ COPY Cargo.toml Cargo.lock ./
 RUN mkdir -p src && echo "fn main() {}" > src/main.rs && cargo build --release --locked && rm -rf src
 
 COPY src ./src
+COPY skills ./skills
 RUN touch src/main.rs && cargo build --release --locked
 
 FROM debian:bookworm-slim
@@ -17,10 +18,11 @@ RUN apt-get update \
     && chown syndicrate:syndicrate /data
 
 COPY --from=build /src/target/release/syndicrate /usr/local/bin/syndicrate
-COPY skills ./skills
+COPY skills /usr/share/syndicrate/skills
 
 ENV SYNDICRATE_DB_PATH=/data/syndicrate.db
 ENV SYNDICRATE_BIND=0.0.0.0:8088
+ENV SYNDICRATE_SKILLS_DIR=/usr/share/syndicrate/skills
 ENV RUST_LOG=syndicrate=info,warn
 
 VOLUME ["/data"]

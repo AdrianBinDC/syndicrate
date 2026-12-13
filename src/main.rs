@@ -13,6 +13,7 @@ use syndicrate::config::Config;
 use syndicrate::http::run_http;
 use syndicrate::server::SyndicrateServer;
 use syndicrate::service::SyndicrateService;
+use syndicrate::skills::SkillRegistry;
 use syndicrate::store::Store;
 use syndicrate::telemetry::{init_logging, Telemetry};
 
@@ -143,7 +144,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     }
 
-    let server = SyndicrateServer::new(service);
+    let skills = Arc::new(SkillRegistry::from_optional_dir(
+        config.skills_dir.as_deref(),
+    )?);
+    info!(
+        skill_count = skills.len(),
+        custom_dir = config.skills_dir.is_some(),
+        "loaded MCP skills catalog"
+    );
+
+    let server = SyndicrateServer::with_skills(service, skills);
 
     if use_http {
         run_http(&cli.bind, server).await?;

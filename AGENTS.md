@@ -50,6 +50,7 @@ All settings are loaded from environment variables (and `.env` via `dotenvy`; ex
 | `SYNDICRATE_OTLP_ENDPOINT` | *(unset)* | Opt-in OTLP/HTTP JSON metrics endpoint (off by default; zero phoning home) |
 | `SYNDICRATE_OTLP_EXPORT_INTERVAL_SECS` | `60` | OTLP export interval in seconds when `SYNDICRATE_OTLP_ENDPOINT` is set (min `10`) |
 | `SYNDICRATE_ALLOW_PRIVATE_NETWORKS` | *(unset / SSRF guard ON)* | Set to `true` only in local dev/testing to allow loopback/private network feed URLs |
+| `SYNDICRATE_SKILLS_DIR` | *(unset / built-in embedded)* | Optional directory path to load MCP skills (`io.modelcontextprotocol/skills`) from disk instead of the compile-time embedded defaults (`/usr/share/syndicrate/skills` in Docker) |
 
 ## Step 2 — Build and Run
 

@@ -9,13 +9,12 @@ This skill teaches you how to create and customize digests of recent articles an
 
 ## Creating a Digest
 
-Use `get_digest` to build a chronological digest of recent updates:
+Use `get_digest` to build a chronological digest of recent updates across all subscribed feeds (or filtered by tag):
 
 ```json
 {
   "tag": "tech",
   "since": "7d",
-  "until": "2026-12-13",
   "limit": 30,
   "offset": 0,
   "refresh_stale": true,
@@ -25,21 +24,23 @@ Use `get_digest` to build a chronological digest of recent updates:
 ```
 
 **Parameters:**
-- `tag`: Optional tag filter (e.g., "tech" or "podcasts")
-- `since`: Only include items published on or after this timestamp (default: "7d")
-- `until`: Only include items published on or before this timestamp
-- `limit`: Maximum items to return (default: 30, max: 200)
-- `offset`: Pagination offset (default: 0)
-- `refresh_stale`: Refresh stale feeds before building digest (default: true)
-- `include_summary`: Include item summary text (default: true)
-- `include_content`: Include full content text (default: false)
+- `tag`: Optional tag filter (e.g., `"tech"` or `"podcasts"`)
+- `since`: Only include items published on or after this timestamp (default: `"7d"`)
+- `until`: Optional upper bound timestamp (e.g., an example date `"2026-12-13"` resolves to `23:59:59Z`)
+- `limit`: Maximum items to return (default: `30`, max: `200`)
+- `offset`: Pagination offset (default: `0`)
+- `refresh_stale`: Refresh stale feeds concurrently before building the digest (default: `true`)
+- `include_summary`: Include item `summary` text (default: `true`)
+- `include_content`: Include full `content_text` (default: `false`)
+
+Returned items include both numeric `published_at` and RFC3339 UTC `published_at_iso` timestamps.
 
 ## Time Window Formats
 
 The `since` and `until` parameters accept multiple formats:
 
 - **RFC3339**: `2026-12-13T00:00:00Z` or `2026-12-13T00:00:00-05:00`
-- **Date**: `2026-12-13` (resolves to 00:00:00Z for `since`, 23:59:59Z for `until`)
+- **Date**: `2026-12-13` (resolves to `00:00:00Z` for `since`, `23:59:59Z` for `until`)
 - **Unix seconds**: `1796688000`
 - **Relative**: `24h`, `7d`, `30m`
 
@@ -57,7 +58,7 @@ Use the `tag` parameter to filter by tag:
 
 ## Controlling Content
 
-Use `include_summary` and `include_content` to control what's included:
+Use `include_summary` and `include_content` to control response size:
 
 - **Headline-only**: `include_summary: false, include_content: false`
 - **With summaries**: `include_summary: true, include_content: false` (default)
@@ -65,11 +66,11 @@ Use `include_summary` and `include_content` to control what's included:
 
 ## Best Practices
 
-1. **Use appropriate time windows**: Shorter windows (24h, 7d) for daily digests, longer windows (30d, 90d) for weekly/monthly reviews
-2. **Use tags to focus**: Filter by tag to see updates from specific topics
-3. **Set reasonable limits**: Higher limits return more items but may be slower
-4. **Use `refresh_stale: false` for speed**: Skip refreshing stale feeds if you only want cached content
-5. **Combine with `search_items`**: Use `search_items` for keyword search, `get_digest` for chronological updates
+1. **Use appropriate time windows**: Shorter windows (`24h`, `7d`) for daily digests, longer windows (`30d`, `90d`) for weekly/monthly reviews
+2. **Use tags to focus**: Filter by `tag` to see updates from specific topics
+3. **Set reasonable limits**: Use `limit` and `offset` to paginate cleanly
+4. **Use `refresh_stale: false` for speed**: Skip refreshing stale feeds when you only want cached content
+5. **Combine with `search_items`**: Use `search_items` for keyword search and `get_digest` for chronological updates
 
 ## Common Workflows
 

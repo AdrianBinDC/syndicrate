@@ -1,14 +1,15 @@
+use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{
-    CallToolResult, CacheScope, ContentBlock, GetSkillRequestParams, GetSkillResult, Implementation,
+    CallToolResult, ContentBlock, GetSkillRequestParams, GetSkillResult, Implementation,
     ListResourceTemplatesResult, ListResourcesResult, ListSkillsResult, PaginatedRequestParams,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
-    ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig, Skill,
-    SkillFrontmatter, SkillResource,
+    ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult, ReadResourceRequestParams,
+    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate,
+    ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
 use rmcp::{tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler};
@@ -19,6 +20,7 @@ use tracing::info;
 
 use crate::error::{Result as AppResult, SyndicrateError};
 use crate::service::SyndicrateService;
+use crate::skills::SkillRegistry;
 use crate::store::UpdateFeedPatch;
 
 const SERVER_INSTRUCTIONS: &str = "\
@@ -300,19 +302,29 @@ fn to_json_tool_result<T: Serialize>(
 #[derive(Clone)]
 pub struct SyndicrateServer {
     service: SyndicrateService,
+    skills: Arc<SkillRegistry>,
     tool_router: ToolRouter<Self>,
 }
 
 impl SyndicrateServer {
     pub fn new(service: SyndicrateService) -> Self {
+        Self::with_skills(service, Arc::new(SkillRegistry::builtin()))
+    }
+
+    pub fn with_skills(service: SyndicrateService, skills: Arc<SkillRegistry>) -> Self {
         Self {
             service,
+            skills,
             tool_router: Self::tool_router(),
         }
     }
 
     pub fn service(&self) -> &SyndicrateService {
         &self.service
+    }
+
+    pub fn skills(&self) -> &SkillRegistry {
+        &self.skills
     }
 
     async fn tracked<F, Fut, T>(
@@ -647,7 +659,7 @@ impl ServerHandler for SyndicrateServer {
         let capabilities = ServerCapabilities::builder()
             .enable_tools()
             .enable_resources()
-            .enable_skills()
+            .enable_skills_with_directory_read()
             .build();
         let server_info = Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
             .with_title("syndicrate")
@@ -662,11 +674,7 @@ impl ServerHandler for SyndicrateServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> std::result::Result<ListSkillsResult, ErrorData> {
-        let skills = load_skills()?;
-        let mut result = ListSkillsResult::with_all_items(skills);
-        result.ttl_ms = Some(300_000); // 5 minutes
-        result.cache_scope = Some(CacheScope::Public);
-        Ok(result)
+        Ok(self.skills.list_skills())
     }
 
     async fn get_skill(
@@ -674,20 +682,15 @@ impl ServerHandler for SyndicrateServer {
         request: GetSkillRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> std::result::Result<GetSkillResult, ErrorData> {
-        let skills = load_skills()?;
-        let skill = skills
-            .into_iter()
-            .find(|s| s.uri == request.uri)
-            .ok_or_else(|| {
-                ErrorData::invalid_params(
-                    format!("no skill at {}", request.uri),
-                    None,
-                )
-            })?;
-        let mut result = GetSkillResult::new(skill);
-        result.ttl_ms = Some(300_000); // 5 minutes
-        result.cache_scope = Some(CacheScope::Public);
-        Ok(result)
+        self.skills.get_skill(&request.uri)
+    }
+
+    async fn read_resource_directory(
+        &self,
+        request: ReadResourceDirectoryRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ReadResourceDirectoryResult, ErrorData> {
+        self.skills.read_resource_directory(&request.uri)
     }
 
     async fn list_resources(
@@ -720,6 +723,8 @@ impl ServerHandler for SyndicrateServer {
             }
         }
 
+        resources.extend(self.skills.resources());
+
         Ok(ListResourcesResult::with_all_items(resources))
     }
 
@@ -743,17 +748,14 @@ impl ServerHandler for SyndicrateServer {
         _context: RequestContext<RoleServer>,
     ) -> std::result::Result<ReadResourceResponse, ErrorData> {
         let uri = request.uri.as_str();
-        
-        // Handle skill URIs
+
         if uri.starts_with("skill://") {
-            let payload = read_skill_file(uri)?;
-            let content = ResourceContents::text(payload, request.uri)
-                .with_mime_type("text/markdown");
-            return Ok(ReadResourceResponse::Complete(ReadResourceResult::new(
-                vec![content],
-            )));
+            let result = self.skills.read_resource(uri).ok_or_else(|| {
+                ErrorData::resource_not_found(format!("unknown skill resource URI '{uri}'"), None)
+            })?;
+            return Ok(ReadResourceResponse::Complete(result));
         }
-        
+
         let payload = if uri == "rss://feeds" {
             let feeds = self.service.list_feeds(None, None)?;
             serde_json::to_string(&json!({ "count": feeds.len(), "feeds": feeds }))
@@ -786,178 +788,6 @@ impl ServerHandler for SyndicrateServer {
             vec![content],
         )))
     }
-}
-
-fn load_skills() -> AppResult<Vec<Skill>> {
-    use rmcp::model::SkillResources;
-    use std::fs;
-    use std::path::Path;
-
-    // Try multiple possible locations for the skills directory
-    let possible_paths = vec![
-        Path::new("/skills").to_path_buf(),
-        Path::new("./skills").to_path_buf(),
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("skills"),
-    ];
-
-    let skills_dir = possible_paths
-        .iter()
-        .find(|p| p.exists())
-        .ok_or_else(|| SyndicrateError::Store("skills directory not found".into()))?;
-
-    let mut skills = vec![];
-    let entries = fs::read_dir(skills_dir)
-        .map_err(|e| SyndicrateError::Store(format!("failed to read skills directory: {e}")))?;
-
-    for entry in entries {
-        let entry = entry
-            .map_err(|e| SyndicrateError::Store(format!("failed to read directory entry: {e}")))?;
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-
-        let skill_md = path.join("SKILL.md");
-        if !skill_md.exists() {
-            continue;
-        }
-
-        let content = fs::read_to_string(&skill_md)
-            .map_err(|e| SyndicrateError::Store(format!("failed to read SKILL.md: {e}")))?;
-
-        // Parse YAML frontmatter
-        let (frontmatter, _) = parse_skill_frontmatter(&content)?;
-        let name = frontmatter
-            .get("name")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| SyndicrateError::Store("skill missing 'name' in frontmatter".into()))?;
-        let description = frontmatter
-            .get("description")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| SyndicrateError::Store("skill missing 'description' in frontmatter".into()))?;
-
-        // Build manifest
-        let skill_uri = format!("skill://{name}/SKILL.md");
-        let mut resources = vec![SkillResource::from_bytes(skill_uri.clone(), content.as_bytes())];
-
-        // Add supporting files
-        if let Ok(files) = fs::read_dir(&path) {
-            for file in files {
-                let file = file.map_err(|e| {
-                    SyndicrateError::Store(format!("failed to read file entry: {e}"))
-                })?;
-                let file_path = file.path();
-                if file_path.is_file() && file_path.file_name().and_then(|n| n.to_str()) != Some("SKILL.md") {
-                    let file_content = fs::read(&file_path).map_err(|e| {
-                        SyndicrateError::Store(format!("failed to read file: {e}"))
-                    })?;
-                    let relative_path = file_path
-                        .strip_prefix(&path)
-                        .map_err(|e| SyndicrateError::Store(format!("failed to strip prefix: {e}")))?;
-                    let file_uri = format!("skill://{name}/{}", relative_path.display());
-                    resources.push(SkillResource::from_bytes(file_uri, &file_content));
-                }
-            }
-        }
-
-        let skill = Skill::new(
-            skill_uri,
-            SkillFrontmatter::new(name, description),
-            SkillResources::Files(resources),
-        );
-        skills.push(skill);
-    }
-
-    Ok(skills)
-}
-
-fn read_skill_file(uri: &str) -> AppResult<String> {
-    use std::fs;
-    use std::path::Path;
-
-    // Parse the skill URI: skill://<name>/<path>
-    let rest = uri
-        .strip_prefix("skill://")
-        .ok_or_else(|| SyndicrateError::Store("invalid skill URI".into()))?;
-    
-    let (name, path) = rest
-        .split_once('/')
-        .ok_or_else(|| SyndicrateError::Store("invalid skill URI".into()))?;
-    
-    // Try multiple possible locations for the skills directory
-    let possible_paths = vec![
-        Path::new("/skills").to_path_buf(),
-        Path::new("./skills").to_path_buf(),
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("skills"),
-    ];
-
-    let skills_dir = possible_paths
-        .iter()
-        .find(|p| p.exists())
-        .ok_or_else(|| SyndicrateError::Store("skills directory not found".into()))?;
-
-    let file_path = skills_dir.join(name).join(path);
-    
-    if !file_path.exists() {
-        return Err(SyndicrateError::NotFound(format!("skill file not found: {uri}")));
-    }
-
-    fs::read_to_string(&file_path)
-        .map_err(|e| SyndicrateError::Store(format!("failed to read skill file: {e}")))
-}
-
-fn parse_skill_frontmatter(content: &str) -> AppResult<(serde_json::Value, String)> {
-    // Simple YAML frontmatter parser for name and description
-    let lines = content.lines();
-    let mut in_frontmatter = false;
-    let mut name = None;
-    let mut description = None;
-
-    for line in lines {
-        if line.trim() == "---" {
-            if !in_frontmatter {
-                in_frontmatter = true;
-                continue;
-            } else {
-                break;
-            }
-        }
-
-        if in_frontmatter {
-            if let Some(value) = line.strip_prefix("name:") {
-                name = Some(value.trim().trim_matches('"').to_string());
-            } else if let Some(value) = line.strip_prefix("description:") {
-                description = Some(value.trim().trim_matches('"').to_string());
-            }
-        }
-    }
-
-    let name = name.ok_or_else(|| SyndicrateError::Store("missing 'name' in frontmatter".into()))?;
-    let description =
-        description.ok_or_else(|| SyndicrateError::Store("missing 'description' in frontmatter".into()))?;
-
-    let frontmatter = json!({
-        "name": name,
-        "description": description,
-    });
-
-    // Find the end of frontmatter
-    let lines = content.lines();
-    let mut line_count = 0;
-    for line in lines {
-        line_count += 1;
-        if line.trim() == "---" && line_count > 1 {
-            break;
-        }
-    }
-
-    let body = content
-        .lines()
-        .skip(line_count)
-        .collect::<Vec<_>>()
-        .join("\n");
-
-    Ok((frontmatter, body))
 }
 
 #[cfg(test)]
