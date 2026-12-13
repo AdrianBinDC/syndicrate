@@ -373,7 +373,13 @@ impl SyndicrateServer {
 impl SyndicrateServer {
     #[tool(
         name = "create_feed",
-        description = "Subscribe to an RSS, Atom, JSON Feed, or podcast URL with optional tags and custom freshness TTL. Validates URL against SSRF rules and optionally fetches initial items immediately."
+        description = "Subscribe to an RSS, Atom, JSON Feed, or podcast URL with optional tags and custom freshness TTL. Validates URL against SSRF rules and optionally fetches initial items immediately.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
     )]
     async fn create_feed(
         &self,
@@ -395,7 +401,13 @@ impl SyndicrateServer {
 
     #[tool(
         name = "list_feeds",
-        description = "List subscribed RSS, Atom, JSON, and podcast feeds, optionally filtered by tag or feed_type."
+        description = "List subscribed RSS, Atom, JSON, and podcast feeds, optionally filtered by tag or feed_type.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn list_feeds(
         &self,
@@ -412,7 +424,13 @@ impl SyndicrateServer {
 
     #[tool(
         name = "get_feed",
-        description = "Get full subscription metadata and cache state for a single feed by ID."
+        description = "Get full subscription metadata and cache state for a single feed by ID.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn get_feed(
         &self,
@@ -427,7 +445,13 @@ impl SyndicrateServer {
 
     #[tool(
         name = "update_feed",
-        description = "Update a subscribed feed's title, URL, description, type, tags, or per-feed freshness TTL."
+        description = "Update a subscribed feed's title, URL, description, type, tags, or per-feed freshness TTL.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn update_feed(
         &self,
@@ -454,7 +478,13 @@ impl SyndicrateServer {
 
     #[tool(
         name = "delete_feed",
-        description = "Unsubscribe from a feed and remove its cached items and search index entries."
+        description = "Unsubscribe from a feed and remove its cached items and search index entries.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn delete_feed(
         &self,
@@ -472,7 +502,13 @@ impl SyndicrateServer {
 
     #[tool(
         name = "preview_feed",
-        description = "Preview an RSS, Atom, JSON Feed, or podcast URL (metadata + latest items/episodes) without subscribing or writing to SQLite. Validates URL against SSRF rules, uses PodcastIndex when indexed (including Podcasting 2.0 metadata) with direct-HTTP fallback, includes RFC3339 published_at_iso timestamps, and omits full content_text by default; set include_content=true to include it or include_summary=false for headline-only output."
+        description = "Preview an RSS, Atom, JSON Feed, or podcast URL (metadata + latest items/episodes) without subscribing or writing to SQLite. Validates URL against SSRF rules, uses PodcastIndex when indexed (including Podcasting 2.0 metadata) with direct-HTTP fallback, includes RFC3339 published_at_iso timestamps, and omits full content_text by default; set include_content=true to include it or include_summary=false for headline-only output.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn preview_feed(
         &self,
@@ -499,7 +535,13 @@ impl SyndicrateServer {
 
     #[tool(
         name = "read_feed",
-        description = "Read paginated items/episodes from a subscribed feed. Prefers local SQLite cache within freshness TTL, uses conditional ETag/Last-Modified (304) when refreshing, includes RFC3339 published_at_iso timestamps, and omits full content_text by default; set include_content=true to include it or include_summary=false for headline-only output."
+        description = "Read paginated items/episodes from a subscribed feed. Prefers local SQLite cache within freshness TTL, uses conditional ETag/Last-Modified (304) when refreshing, includes RFC3339 published_at_iso timestamps, and omits full content_text by default; set include_content=true to include it or include_summary=false for headline-only output.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn read_feed(
         &self,
@@ -538,7 +580,13 @@ impl SyndicrateServer {
 
     #[tool(
         name = "get_digest",
-        description = "Build a chronological digest of recent articles and podcast episodes across all feeds or a specific tag (default window: last 7d). Includes RFC3339 published_at_iso timestamps and omits full content_text by default for compact payloads; set include_content=true to include it or include_summary=false for headline-only output."
+        description = "Build a chronological digest of recent articles and podcast episodes across all feeds or a specific tag (default window: last 7d). Includes RFC3339 published_at_iso timestamps and omits full content_text by default for compact payloads; set include_content=true to include it or include_summary=false for headline-only output.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn get_digest(
         &self,
@@ -578,7 +626,13 @@ impl SyndicrateServer {
 
     #[tool(
         name = "search_items",
-        description = "Full-text search (SQLite FTS5) across cached articles and podcast episodes, optionally filtered by feed_id, tag, or since/until timestamps. Includes RFC3339 published_at_iso timestamps and always searches full content_text while omitting it from returned items by default; set include_content=true to include it or include_summary=false for headline-only output."
+        description = "Full-text search (SQLite FTS5) across cached articles and podcast episodes, optionally filtered by feed_id, tag, or since/until timestamps. Includes RFC3339 published_at_iso timestamps and always searches full content_text while omitting it from returned items by default; set include_content=true to include it or include_summary=false for headline-only output.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn search_items(
         &self,
@@ -615,7 +669,13 @@ impl SyndicrateServer {
 
     #[tool(
         name = "search_podcasts",
-        description = "Search for podcasts using PodcastIndex.org API by default, with automatic fallback to Apple iTunes Search API if credentials are absent or PodcastIndex is unavailable. Results are cached locally."
+        description = "Search for podcasts using PodcastIndex.org API by default, with automatic fallback to Apple iTunes Search API if credentials are absent or PodcastIndex is unavailable. Results are cached locally.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
     )]
     async fn search_podcasts(
         &self,
@@ -631,7 +691,13 @@ impl SyndicrateServer {
 
     #[tool(
         name = "purge_cache",
-        description = "Evict expired cache entries older than the configured retention window (default 30 days), or when all=true clear all cached items, search responses, and per-feed ETag/Last-Modified validators so subsequent fetches repopulate items instead of returning 304 Not Modified. Never deletes feed subscriptions."
+        description = "Evict expired cache entries older than the configured retention window (default 30 days), or when all=true clear all cached items, search responses, and per-feed ETag/Last-Modified validators so subsequent fetches repopulate items instead of returning 304 Not Modified. Never deletes feed subscriptions.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn purge_cache(
         &self,
@@ -645,7 +711,13 @@ impl SyndicrateServer {
 
     #[tool(
         name = "get_stats",
-        description = "Return privacy-preserving aggregate telemetry (cache hit ratio, 304 savings, provider breakdown, tool latencies, store counts) with zero URLs, titles, queries, or secrets."
+        description = "Return privacy-preserving aggregate telemetry (cache hit ratio, 304 savings, provider breakdown, tool latencies, store counts) with zero URLs, titles, queries, or secrets.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        )
     )]
     async fn get_stats(&self) -> std::result::Result<CallToolResult, ErrorData> {
         self.tracked("get_stats", || async move { self.service.stats() })
