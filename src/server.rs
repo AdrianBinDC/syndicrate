@@ -31,6 +31,8 @@ use crate::skills::SkillRegistry;
 use crate::store::{DigestItem, FeedRecord, PurgeSummary, UpdateFeedPatch};
 use crate::telemetry::TelemetrySnapshot;
 
+const DEFAULT_DIGEST_SUMMARY_MAX_CHARS: usize = 280;
+
 const SERVER_INSTRUCTIONS: &str = "\
 syndicrate is a privacy-preserving RSS, Atom, JSON Feed, and podcast MCP server.
 - Use `search_podcasts` to discover podcast feeds (PodcastIndex primary with automatic Apple fallback), `preview_feed` to inspect latest items/liveness without subscribing, and `create_feed` to subscribe.
@@ -153,6 +155,8 @@ pub struct DigestArgs {
     /// Include item `summary` text on returned items (default: true). Set to false for compact headline/link/timestamp listings.
     #[serde(default = "default_true")]
     pub include_summary: bool,
+    /// Maximum characters per item summary in digest responses (default: 280; set to 0 for full stored summary up to 1000 chars). Ignored when include_summary=false.
+    pub summary_max_chars: Option<usize>,
     /// Include full article/episode `content_text` on returned items (default: false, returning compact metadata and `summary`).
     #[serde(default)]
     pub include_content: bool,
@@ -228,6 +232,38 @@ fn default_digest_limit() -> usize {
 
 fn default_podcast_limit() -> usize {
     10
+}
+
+fn truncate_summary(text: &str, max_chars: usize) -> String {
+    if max_chars == 0 || text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let limit = max_chars.saturating_sub(1);
+    let hard_byte_end = text
+        .char_indices()
+        .nth(limit)
+        .map(|(idx, _)| idx)
+        .unwrap_or(text.len());
+    let prefix = &text[..hard_byte_end];
+    let next_is_ws = text[hard_byte_end..]
+        .chars()
+        .next()
+        .is_some_and(char::is_whitespace);
+    let cut_byte_end = if !next_is_ws {
+        if let Some(ws_idx) = prefix.rfind(char::is_whitespace) {
+            if prefix[..ws_idx].chars().count() >= limit / 2 {
+                ws_idx
+            } else {
+                hard_byte_end
+            }
+        } else {
+            hard_byte_end
+        }
+    } else {
+        hard_byte_end
+    };
+    let trimmed = text[..cut_byte_end].trim_end();
+    format!("{trimmed}…")
 }
 
 /// Parse an RFC3339 timestamp (with Z or offset), `YYYY-MM-DD` date (00:00:00Z),
@@ -669,7 +705,7 @@ impl SyndicrateServer {
     #[tool(
         name = "get_digest",
         title = "Get Feed Digest",
-        description = "Build a chronological digest of recent articles and podcast episodes across all feeds or a specific tag (default window: last 7d). Includes RFC3339 published_at_iso timestamps and omits full content_text by default for compact payloads; set include_content=true to include it or include_summary=false for headline-only output.",
+        description = "Build a chronological digest of recent articles and podcast episodes across all feeds or a specific tag (default window: last 7d). Includes RFC3339 published_at_iso timestamps, caps item summaries at 280 chars by default (override via summary_max_chars or set to 0 for full stored summary), and omits full content_text by default for compact payloads; set include_content=true to include it or include_summary=false for headline-only scans.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -726,13 +762,20 @@ impl SyndicrateServer {
             }
 
             let mut digest = digest_result?;
-            if !args.include_content || !args.include_summary {
+            let max_chars = args
+                .summary_max_chars
+                .unwrap_or(DEFAULT_DIGEST_SUMMARY_MAX_CHARS);
+            if !args.include_content || !args.include_summary || max_chars > 0 {
                 for entry in &mut digest.items {
                     if !args.include_content {
                         entry.item.content_text = None;
                     }
                     if !args.include_summary {
                         entry.item.summary = None;
+                    } else if max_chars > 0 {
+                        if let Some(summary) = entry.item.summary.as_mut() {
+                            *summary = truncate_summary(summary, max_chars);
+                        }
                     }
                 }
             }
@@ -1196,7 +1239,9 @@ impl ServerHandler for SyndicrateServer {
                 };
                 let text = format!(
                     "Prepare a concise daily briefing of recent articles and podcast episodes. \
-                     Call `get_digest` {filter_note}. Group key updates by topic or feed, \
+                     Call `get_digest` {filter_note} (summaries are capped at 280 chars by default via \
+                     `summary_max_chars`, set to `0` for full summaries, or `include_summary=false` for \
+                     headline-only scans). Group key updates by topic or feed, \
                      highlight notable episodes or releases, and use `read_feed` or `search_items` \
                      when you need full item details."
                 );

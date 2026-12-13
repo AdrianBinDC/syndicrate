@@ -2318,3 +2318,136 @@ async fn get_digest_emits_mcp_progress_notifications_for_stale_feeds() {
     drop(client);
     let _ = server_handle.await;
 }
+
+#[tokio::test]
+async fn get_digest_truncates_long_summaries_by_default_while_preserving_full_stored_summary() {
+    let feed_server = MockServer::start().await;
+    let now = chrono::Utc::now();
+    let published_rfc3339 = now.to_rfc3339();
+
+    // Build a 700-char summary containing multi-byte UTF-8 punctuation and emoji.
+    let unit = "Rust 🦀 ecosystem update — async traits, zero-copy parsing, and fast builds! ";
+    let mut long_summary = String::new();
+    while long_summary.chars().count() < 700 {
+        long_summary.push_str(unit);
+    }
+    let long_summary: String = long_summary.chars().take(700).collect();
+    assert_eq!(long_summary.chars().count(), 700);
+
+    let json_feed = json!({
+        "version": "https://jsonfeed.org/version/1.1",
+        "title": "Summary Cap Feed",
+        "home_page_url": "https://cap.example.com/",
+        "items": [
+            {
+                "id": "cap-item-1",
+                "url": "https://cap.example.com/item-1",
+                "title": "Long Summary Item",
+                "summary": long_summary,
+                "date_published": published_rfc3339
+            }
+        ]
+    });
+
+    Mock::given(method("GET"))
+        .and(path("/cap.json"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json_feed))
+        .mount(&feed_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(now.timestamp()));
+    let (service, _tel) = build_test_service(None, feed_server.uri(), false, 1024 * 1024, clock);
+    let created = service
+        .create_feed(
+            format!("{}/cap.json", feed_server.uri()),
+            None,
+            vec!["cap".into()],
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+
+    use rmcp::ServiceExt as RmcpServiceExt;
+    let server = SyndicrateServer::new(service);
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server_handle = tokio::spawn(async move {
+        let running = server.serve(server_io).await.unwrap();
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.unwrap();
+
+    // 1. Default get_digest caps summary at <= 280 chars and appends '…'
+    let default_digest = extract_tool_json(
+        &client
+            .call_tool(CallToolRequestParams::new("get_digest"))
+            .await
+            .unwrap(),
+    );
+    let default_summary = default_digest["items"][0]["item"]["summary"]
+        .as_str()
+        .unwrap();
+    assert!(
+        default_summary.chars().count() <= 280,
+        "expected default summary <= 280 chars, got {} chars",
+        default_summary.chars().count()
+    );
+    assert!(
+        default_summary.ends_with('…'),
+        "expected truncated summary to end with '…', got: {default_summary}"
+    );
+
+    // 2. Custom summary_max_chars: 80
+    let custom_args = json!({ "summary_max_chars": 80 })
+        .as_object()
+        .cloned()
+        .unwrap();
+    let custom_digest = extract_tool_json(
+        &client
+            .call_tool(CallToolRequestParams::new("get_digest").with_arguments(custom_args))
+            .await
+            .unwrap(),
+    );
+    let custom_summary = custom_digest["items"][0]["item"]["summary"]
+        .as_str()
+        .unwrap();
+    assert!(
+        custom_summary.chars().count() <= 80,
+        "expected custom summary <= 80 chars, got {} chars",
+        custom_summary.chars().count()
+    );
+    assert!(custom_summary.ends_with('…'));
+
+    // 3. summary_max_chars: 0 returns full 700-char summary
+    let full_args = json!({ "summary_max_chars": 0 })
+        .as_object()
+        .cloned()
+        .unwrap();
+    let full_digest = extract_tool_json(
+        &client
+            .call_tool(CallToolRequestParams::new("get_digest").with_arguments(full_args))
+            .await
+            .unwrap(),
+    );
+    let full_summary = full_digest["items"][0]["item"]["summary"].as_str().unwrap();
+    assert_eq!(full_summary.chars().count(), 700);
+    assert_eq!(full_summary, long_summary);
+
+    // 4. read_feed still returns the full 700-char summary stored in SQLite
+    let read_args = json!({ "feed_id": created.id })
+        .as_object()
+        .cloned()
+        .unwrap();
+    let read_res = extract_tool_json(
+        &client
+            .call_tool(CallToolRequestParams::new("read_feed").with_arguments(read_args))
+            .await
+            .unwrap(),
+    );
+    let stored_summary = read_res["items"][0]["summary"].as_str().unwrap();
+    assert_eq!(stored_summary.chars().count(), 700);
+    assert_eq!(stored_summary, long_summary);
+
+    drop(client);
+    let _ = server_handle.await;
+}
