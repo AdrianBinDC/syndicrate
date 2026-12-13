@@ -23,6 +23,7 @@ use crate::store::{
 use crate::telemetry::{Telemetry, TelemetrySnapshot};
 
 const MAX_CONCURRENT_DIGEST_REFRESHES: usize = 8;
+const PODCASTINDEX_INCREMENTAL_OVERLAP_SECS: i64 = 86_400;
 
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
@@ -792,11 +793,9 @@ impl SyndicrateService {
         if !self.directory.supports_episode_lookup() {
             return None;
         }
-        // Skip PodcastIndex for feeds already confirmed to be non-podcasts (e.g. Atom/JSON blogs).
-        if feed.podcastindex_id.is_none()
-            && feed.last_fetched_at.is_some()
-            && feed.feed_type != "podcast"
-        {
+        // Skip PodcastIndex for feeds already fetched without a PodcastIndex ID (unindexed
+        // podcasts or non-podcasts); purge_cache(all: true) clears last_fetched_at to re-probe.
+        if feed.podcastindex_id.is_none() && feed.last_fetched_at.is_some() {
             return None;
         }
 
@@ -817,9 +816,12 @@ impl SyndicrateService {
             }
         };
 
+        let since = feed
+            .last_fetched_at
+            .map(|ts| ts.saturating_sub(PODCASTINDEX_INCREMENTAL_OVERLAP_SECS));
         let episodes = match self
             .directory
-            .fetch_episodes_by_feed_id(podcastindex_id, None, 100)
+            .fetch_episodes_by_feed_id(podcastindex_id, since, 100)
             .await
         {
             Ok(eps) => eps,

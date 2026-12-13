@@ -2,7 +2,9 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use serde_json::json;
-use wiremock::matchers::{header, header_exists, method, path, query_param};
+use wiremock::matchers::{
+    header, header_exists, method, path, query_param, query_param_is_missing,
+};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use syndicrate::clients::apple::ApplePodcastsClient;
@@ -547,4 +549,159 @@ async fn other_statuses_and_endpoints_still_return_provider_unavailable() {
         matches!(&err_episodes, SyndicrateError::ProviderUnavailable(msg) if msg.contains("404")),
         "expected ProviderUnavailable(404) for /episodes/byfeedid, got: {err_episodes:?}"
     );
+}
+
+#[tokio::test]
+async fn podcastindex_subsequent_refresh_sends_incremental_since_and_purge_resets_it() {
+    let pi_server = MockServer::start().await;
+    let origin_server = MockServer::start().await;
+    let apple_server = MockServer::start().await;
+
+    let feed_url = format!("{}/podcast.rss", origin_server.uri());
+    let initial_ts = 1_796_700_000_i64;
+    let expected_since = (initial_ts - 86_400).to_string();
+
+    Mock::given(method("GET"))
+        .and(path("/podcast.rss"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(SAMPLE_RSS))
+        .expect(0)
+        .mount(&origin_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/podcasts/byfeedurl"))
+        .and(query_param("url", feed_url.as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "true",
+            "feed": {
+                "id": 75075,
+                "title": "Rustacean Station",
+                "url": feed_url
+            }
+        })))
+        .expect(1)
+        .mount(&pi_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/episodes/byfeedid"))
+        .and(query_param("id", "75075"))
+        .and(query_param("fulltext", "true"))
+        .and(query_param_is_missing("since"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "true",
+            "items": [
+                {
+                    "id": 9001,
+                    "guid": "ep-1",
+                    "title": "Episode 1",
+                    "link": "https://rustacean-station.org/episode/1",
+                    "datePublished": 1796600000
+                }
+            ]
+        })))
+        .expect(2)
+        .mount(&pi_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/episodes/byfeedid"))
+        .and(query_param("id", "75075"))
+        .and(query_param("fulltext", "true"))
+        .and(query_param("since", expected_since.as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "true",
+            "items": [
+                {
+                    "id": 9002,
+                    "guid": "ep-2",
+                    "title": "Episode 2",
+                    "link": "https://rustacean-station.org/episode/2",
+                    "datePublished": 1796701000
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&pi_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(initial_ts));
+    let (service, _tel) = build_service(
+        Some(pi_server.uri()),
+        apple_server.uri(),
+        Arc::clone(&clock),
+    );
+
+    let feed = service
+        .create_feed(feed_url, None, vec!["podcasts".into()], None, true)
+        .await
+        .unwrap();
+    assert_eq!(feed.podcastindex_id, Some(75075));
+    assert_eq!(feed.last_fetched_at, Some(initial_ts));
+
+    // Advance clock past freshness TTL (1800s) -> stale refresh sends since = last_fetched_at - 86400.
+    clock.store(initial_ts + 2000, Ordering::SeqCst);
+    let refreshed = service
+        .read_feed(feed.id, 10, 0, None, None, false)
+        .await
+        .unwrap();
+    assert!(!refreshed.from_cache);
+    assert_eq!(refreshed.items.len(), 2);
+    let guids: Vec<&str> = refreshed.items.iter().map(|i| i.guid.as_str()).collect();
+    assert!(guids.contains(&"ep-1"));
+    assert!(guids.contains(&"ep-2"));
+
+    // purge_cache(true) clears last_fetched_at -> next refresh omits `since` to repopulate full history.
+    service.purge_cache(true).await.unwrap();
+    let repopulated = service
+        .read_feed(feed.id, 10, 0, None, None, false)
+        .await
+        .unwrap();
+    assert!(!repopulated.from_cache);
+    assert_eq!(repopulated.items.len(), 1);
+    assert_eq!(repopulated.items[0].guid, "ep-1");
+}
+
+#[tokio::test]
+async fn unindexed_podcast_feed_skips_podcastindex_on_subsequent_refreshes() {
+    let pi_server = MockServer::start().await;
+    let origin_server = MockServer::start().await;
+    let apple_server = MockServer::start().await;
+
+    let feed_url = format!("{}/podcast.rss", origin_server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/podcasts/byfeedurl"))
+        .and(query_param("url", feed_url.as_str()))
+        .respond_with(ResponseTemplate::new(404))
+        .expect(1)
+        .mount(&pi_server)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/podcast.rss"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(SAMPLE_RSS))
+        .expect(2)
+        .mount(&origin_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(1_796_700_000));
+    let (service, _tel) = build_service(Some(pi_server.uri()), apple_server.uri(), clock);
+
+    let feed = service
+        .create_feed(feed_url, None, vec!["podcasts".into()], None, true)
+        .await
+        .unwrap();
+    assert_eq!(feed.feed_type, "podcast");
+    assert_eq!(feed.podcastindex_id, None);
+    assert!(feed.last_fetched_at.is_some(), "feed: {feed:?}");
+
+    // Forced refresh should skip /podcasts/byfeedurl (expect(1)) and refresh directly via RSS.
+    let refreshed = service
+        .read_feed(feed.id, 10, 0, None, None, true)
+        .await
+        .unwrap();
+    assert!(!refreshed.from_cache);
+    assert_eq!(refreshed.items.len(), 1);
+    assert_eq!(refreshed.items[0].guid, "rss-ep-1");
 }
