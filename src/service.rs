@@ -22,7 +22,7 @@ use crate::store::{
 };
 use crate::telemetry::{Telemetry, TelemetrySnapshot};
 
-const MAX_CONCURRENT_DIGEST_REFRESHES: usize = 8;
+const MAX_CONCURRENT_DIGEST_REFRESHES: usize = 16;
 const PODCASTINDEX_INCREMENTAL_OVERLAP_SECS: i64 = 86_400;
 const SLOW_REFRESH_WARN_MS: u64 = 1_500;
 
@@ -100,6 +100,8 @@ pub struct ReadFeedResponse {
 pub struct DigestResponse {
     pub feeds_checked: usize,
     pub feeds_refreshed: usize,
+    #[serde(default)]
+    pub stale_feeds_queued: usize,
     pub cache_hits: usize,
     pub refresh_errors: usize,
     pub items: Vec<DigestItem>,
@@ -576,11 +578,39 @@ impl SyndicrateService {
         refresh_stale: bool,
         progress_tx: Option<tokio::sync::mpsc::UnboundedSender<(usize, usize)>>,
     ) -> Result<DigestResponse> {
+        self.get_digest_with_options(
+            tag,
+            since,
+            until,
+            limit,
+            offset,
+            refresh_stale,
+            false,
+            progress_tx,
+        )
+        .await
+    }
+
+    /// Generate a digest of recent items across all feeds or a specific tag,
+    /// supporting stale-while-revalidate `background_refresh` and optional progress updates.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_digest_with_options(
+        &self,
+        tag: Option<&str>,
+        since: Option<i64>,
+        until: Option<i64>,
+        limit: usize,
+        offset: usize,
+        refresh_stale: bool,
+        background_refresh: bool,
+        progress_tx: Option<tokio::sync::mpsc::UnboundedSender<(usize, usize)>>,
+    ) -> Result<DigestResponse> {
         self.maybe_evict_expired().await?;
 
         let feeds = self.list_feeds(tag, None).await?;
         let now = self.now();
         let mut feeds_refreshed = 0usize;
+        let mut stale_feeds_queued = 0usize;
         let mut cache_hits = 0usize;
         let mut refresh_errors = 0usize;
 
@@ -603,41 +633,24 @@ impl SyndicrateService {
             }
 
             if !stale_feeds.is_empty() {
-                let total = stale_feeds.len();
-                let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_DIGEST_REFRESHES));
-                let mut join_set = JoinSet::new();
-                for feed in stale_feeds {
+                if background_refresh {
+                    stale_feeds_queued = stale_feeds.len();
                     let svc = self.clone();
-                    let sem = Arc::clone(&semaphore);
-                    join_set.spawn(async move {
-                        let _permit = sem.acquire_owned().await;
-                        let feed_id = feed.id;
-                        let res = svc.refresh_feed_internal(&feed).await;
-                        (feed_id, res)
+                    tokio::spawn(async move {
+                        let (refreshed, errors) =
+                            Self::refresh_stale_feeds_batch(svc, stale_feeds, None).await;
+                        debug!(
+                            feeds_refreshed = refreshed,
+                            refresh_errors = errors,
+                            "completed background digest feed refresh"
+                        );
                     });
-                }
-
-                let mut completed: usize = 0;
-                while let Some(joined) = join_set.join_next().await {
-                    match joined {
-                        Ok((_, Ok(_))) => feeds_refreshed += 1,
-                        Ok((feed_id, Err(err))) => {
-                            refresh_errors += 1;
-                            warn!(
-                                feed_id,
-                                error = %err,
-                                "digest refresh failed for feed; continuing with cached items"
-                            );
-                        }
-                        Err(join_err) => {
-                            refresh_errors += 1;
-                            warn!(error = %join_err, "digest refresh task panicked");
-                        }
-                    }
-                    completed += 1;
-                    if let Some(tx) = &progress_tx {
-                        let _ = tx.send((completed, total));
-                    }
+                } else {
+                    let (refreshed, errors) =
+                        Self::refresh_stale_feeds_batch(self.clone(), stale_feeds, progress_tx)
+                            .await;
+                    feeds_refreshed = refreshed;
+                    refresh_errors = errors;
                 }
             }
         }
@@ -653,6 +666,7 @@ impl SyndicrateService {
         info!(
             feeds_checked = feeds.len(),
             feeds_refreshed,
+            stale_feeds_queued,
             cache_hits,
             refresh_errors,
             items_returned = items.len(),
@@ -662,10 +676,57 @@ impl SyndicrateService {
         Ok(DigestResponse {
             feeds_checked: feeds.len(),
             feeds_refreshed,
+            stale_feeds_queued,
             cache_hits,
             refresh_errors,
             items,
         })
+    }
+
+    async fn refresh_stale_feeds_batch(
+        svc: Self,
+        stale_feeds: Vec<FeedRecord>,
+        progress_tx: Option<tokio::sync::mpsc::UnboundedSender<(usize, usize)>>,
+    ) -> (usize, usize) {
+        let total = stale_feeds.len();
+        let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_DIGEST_REFRESHES));
+        let mut join_set = JoinSet::new();
+        for feed in stale_feeds {
+            let svc = svc.clone();
+            let sem = Arc::clone(&semaphore);
+            join_set.spawn(async move {
+                let _permit = sem.acquire_owned().await;
+                let feed_id = feed.id;
+                let res = svc.refresh_feed_internal(&feed).await;
+                (feed_id, res)
+            });
+        }
+
+        let mut feeds_refreshed = 0usize;
+        let mut refresh_errors = 0usize;
+        let mut completed: usize = 0;
+        while let Some(joined) = join_set.join_next().await {
+            match joined {
+                Ok((_, Ok(_))) => feeds_refreshed += 1,
+                Ok((feed_id, Err(err))) => {
+                    refresh_errors += 1;
+                    warn!(
+                        feed_id,
+                        error = %err,
+                        "digest refresh failed for feed; continuing with cached items"
+                    );
+                }
+                Err(join_err) => {
+                    refresh_errors += 1;
+                    warn!(error = %join_err, "digest refresh task panicked");
+                }
+            }
+            completed += 1;
+            if let Some(tx) = &progress_tx {
+                let _ = tx.send((completed, total));
+            }
+        }
+        (feeds_refreshed, refresh_errors)
     }
 
     /// Full-text search across cached articles and podcast episodes.
