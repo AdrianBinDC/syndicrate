@@ -2,6 +2,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
 use rusqlite::{params, Connection, OptionalExtension};
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::clients::{PodcastPerson, PodcastTranscript};
@@ -97,7 +98,7 @@ CREATE TABLE IF NOT EXISTS search_cache (
 CREATE INDEX IF NOT EXISTS idx_search_cache_cached_at ON search_cache(cached_at);
 "#;
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct FeedRecord {
     pub id: i64,
     pub url: String,
@@ -143,7 +144,7 @@ pub struct UpdateFeedPatch {
     pub freshness_ttl_secs: Option<Option<u64>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct ItemRecord {
     pub id: i64,
     pub feed_id: i64,
@@ -199,7 +200,7 @@ pub struct NewItem {
     pub episode_number: Option<u64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct DigestItem {
     pub feed_id: i64,
     pub feed_title: String,
@@ -207,13 +208,13 @@ pub struct DigestItem {
     pub item: ItemRecord,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct PurgeSummary {
     pub items_deleted: usize,
     pub search_entries_deleted: usize,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 pub struct StoreCounts {
     pub feeds: u64,
     pub cached_items: u64,

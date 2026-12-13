@@ -1671,3 +1671,112 @@ async fn concurrent_store_operations_run_cleanly_on_shared_service() {
         res.unwrap();
     }
 }
+
+#[tokio::test]
+async fn mcp_tools_expose_object_output_schemas_and_structured_content() {
+    let feed_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/feed.xml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(RSS_PODCAST_V1))
+        .mount(&feed_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(1_796_700_000));
+    let (service, _tel) = build_test_service(None, feed_server.uri(), false, 1024 * 1024, clock);
+
+    use rmcp::model::CallToolRequestParams;
+    use rmcp::ServiceExt as RmcpServiceExt;
+    let server = SyndicrateServer::new(service);
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server_handle = tokio::spawn(async move {
+        let running = server.serve(server_io).await.unwrap();
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.unwrap();
+
+    // 1. All 13 tools must expose an object-rooted outputSchema in tools/list
+    let tools = client.list_all_tools().await.unwrap();
+    assert_eq!(tools.len(), 13);
+    for tool in &tools {
+        let schema = tool
+            .output_schema
+            .as_ref()
+            .unwrap_or_else(|| panic!("tool {} missing output_schema", tool.name));
+        assert_eq!(
+            schema.get("type").and_then(|v| v.as_str()),
+            Some("object"),
+            "tool {} output_schema must have type=object, got: {:?}",
+            tool.name,
+            schema
+        );
+    }
+
+    // Helper: assert structured_content is present and identical to parsed text content
+    fn assert_structured_matches_text(res: &rmcp::model::CallToolResult) -> serde_json::Value {
+        let structured = res
+            .structured_content
+            .as_ref()
+            .expect("expected structured_content to be Some");
+        let text_val = serde_json::to_value(&res.content[0]).unwrap();
+        let text = text_val["text"].as_str().unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(structured, &parsed);
+        structured.clone()
+    }
+
+    // 2. Call multiple tools over the wire and verify structuredContent parity
+    let stats_res = client
+        .call_tool(CallToolRequestParams::new("get_stats"))
+        .await
+        .unwrap();
+    let stats_json = assert_structured_matches_text(&stats_res);
+    assert_eq!(stats_json["service"], "syndicrate");
+
+    let create_args = serde_json::json!({
+        "url": format!("{}/feed.xml", feed_server.uri()),
+        "tags": ["rust"],
+        "fetch_now": true
+    })
+    .as_object()
+    .cloned()
+    .unwrap();
+    let created_res = client
+        .call_tool(CallToolRequestParams::new("create_feed").with_arguments(create_args))
+        .await
+        .unwrap();
+    let created_json = assert_structured_matches_text(&created_res);
+    let feed_id = created_json["id"].as_i64().unwrap();
+
+    let list_res = client
+        .call_tool(CallToolRequestParams::new("list_feeds"))
+        .await
+        .unwrap();
+    let list_json = assert_structured_matches_text(&list_res);
+    assert_eq!(list_json["count"], 1);
+
+    let search_args = serde_json::json!({ "query": "borrow" })
+        .as_object()
+        .cloned()
+        .unwrap();
+    let search_res = client
+        .call_tool(CallToolRequestParams::new("search_items").with_arguments(search_args))
+        .await
+        .unwrap();
+    let search_json = assert_structured_matches_text(&search_res);
+    assert_eq!(search_json["count"], 1);
+
+    let del_args = serde_json::json!({ "feed_id": feed_id })
+        .as_object()
+        .cloned()
+        .unwrap();
+    let del_res = client
+        .call_tool(CallToolRequestParams::new("delete_feed").with_arguments(del_args))
+        .await
+        .unwrap();
+    let del_json = assert_structured_matches_text(&del_res);
+    assert_eq!(del_json["deleted"], true);
+    assert_eq!(del_json["feed_id"], feed_id);
+
+    let _ = client.cancel().await;
+    let _ = server_handle.await;
+}

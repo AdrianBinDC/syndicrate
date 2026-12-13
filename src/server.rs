@@ -3,13 +3,13 @@ use std::time::Instant;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use rmcp::handler::server::router::tool::ToolRouter;
-use rmcp::handler::server::wrapper::Parameters;
+use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{
-    CallToolResult, ContentBlock, GetSkillRequestParams, GetSkillResult, Implementation,
-    ListResourceTemplatesResult, ListResourcesResult, ListSkillsResult, PaginatedRequestParams,
+    GetSkillRequestParams, GetSkillResult, Implementation, ListResourceTemplatesResult,
+    ListResourcesResult, ListSkillsResult, PaginatedRequestParams,
     ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult, ReadResourceRequestParams,
     ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ResourceTemplate,
-    ServerCapabilities, ServerConfig,
+    ServerCapabilities, ServerConfig, SkillFrontmatter, SkillResource, SkillResources,
 };
 use rmcp::service::RequestContext;
 use rmcp::{tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler};
@@ -19,9 +19,13 @@ use serde_json::json;
 use tracing::info;
 
 use crate::error::{Result as AppResult, SyndicrateError};
-use crate::service::SyndicrateService;
+use crate::service::{
+    DigestResponse, PodcastSearchToolResponse, PreviewFeedResponse, ReadFeedResponse,
+    SyndicrateService,
+};
 use crate::skills::SkillRegistry;
-use crate::store::UpdateFeedPatch;
+use crate::store::{DigestItem, FeedRecord, PurgeSummary, UpdateFeedPatch};
+use crate::telemetry::TelemetrySnapshot;
 
 const SERVER_INSTRUCTIONS: &str = "\
 syndicrate is a privacy-preserving RSS, Atom, JSON Feed, and podcast MCP server.
@@ -295,16 +299,57 @@ fn validate_time_range(since: Option<i64>, until: Option<i64>) -> AppResult<()> 
     Ok(())
 }
 
-fn to_json_tool_result<T: Serialize>(
-    value: &T,
-) -> std::result::Result<(CallToolResult, usize), ErrorData> {
-    let text =
-        serde_json::to_string(value).map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
-    let payload_bytes = text.len();
-    Ok((
-        CallToolResult::success(vec![ContentBlock::text(text)]),
-        payload_bytes,
-    ))
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct ListFeedsResponse {
+    pub count: usize,
+    pub feeds: Vec<FeedRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct DeleteFeedResponse {
+    pub deleted: bool,
+    pub feed_id: i64,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct SearchItemsResponse {
+    pub count: usize,
+    pub items: Vec<DigestItem>,
+}
+
+#[derive(Debug, Clone, Serialize, JsonSchema)]
+pub struct SkillSummary {
+    pub name: String,
+    pub uri: String,
+    pub description: String,
+    pub resources: Vec<SkillResource>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, JsonSchema)]
+pub struct LoadSkillResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub count: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub skills: Option<Vec<SkillSummary>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frontmatter: Option<SkillFrontmatter>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resources: Option<Vec<SkillResource>>,
+}
+
+fn skill_resources_vec(resources: SkillResources) -> Vec<SkillResource> {
+    match resources {
+        SkillResources::Files(files) => files,
+        _ => Vec::new(),
+    }
 }
 
 fn extract_skill_resource_text(result: ReadResourceResult) -> AppResult<(String, Option<String>)> {
@@ -353,11 +398,11 @@ impl SyndicrateServer {
         &self,
         tool_name: &'static str,
         f: F,
-    ) -> std::result::Result<CallToolResult, ErrorData>
+    ) -> std::result::Result<Json<T>, ErrorData>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = AppResult<T>>,
-        T: Serialize,
+        T: Serialize + JsonSchema + 'static,
     {
         let start = Instant::now();
         let outcome = f().await;
@@ -367,7 +412,9 @@ impl SyndicrateServer {
             .record_tool_call(tool_name, elapsed_ms, outcome.is_err());
         match outcome {
             Ok(val) => {
-                let (result, payload_bytes) = to_json_tool_result(&val)?;
+                let payload_bytes = serde_json::to_vec(&val)
+                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
+                    .len();
                 info!(
                     tool = tool_name,
                     duration_ms = elapsed_ms,
@@ -375,7 +422,7 @@ impl SyndicrateServer {
                     is_error = false,
                     "mcp tool call"
                 );
-                Ok(result)
+                Ok(Json(val))
             }
             Err(err) => {
                 info!(
@@ -406,7 +453,7 @@ impl SyndicrateServer {
     async fn create_feed(
         &self,
         Parameters(args): Parameters<CreateFeedArgs>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
+    ) -> std::result::Result<Json<FeedRecord>, ErrorData> {
         self.tracked("create_feed", || async move {
             self.service
                 .create_feed(
@@ -434,13 +481,16 @@ impl SyndicrateServer {
     async fn list_feeds(
         &self,
         Parameters(args): Parameters<ListFeedsArgs>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
+    ) -> std::result::Result<Json<ListFeedsResponse>, ErrorData> {
         self.tracked("list_feeds", || async move {
             let feeds = self
                 .service
                 .list_feeds(args.tag.as_deref(), args.feed_type.as_deref())
                 .await?;
-            Ok(json!({ "count": feeds.len(), "feeds": feeds }))
+            Ok(ListFeedsResponse {
+                count: feeds.len(),
+                feeds,
+            })
         })
         .await
     }
@@ -458,7 +508,7 @@ impl SyndicrateServer {
     async fn get_feed(
         &self,
         Parameters(args): Parameters<FeedIdArgs>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
+    ) -> std::result::Result<Json<FeedRecord>, ErrorData> {
         self.tracked("get_feed", || async move {
             self.service.get_feed(args.feed_id).await
         })
@@ -478,7 +528,7 @@ impl SyndicrateServer {
     async fn update_feed(
         &self,
         Parameters(args): Parameters<UpdateFeedArgs>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
+    ) -> std::result::Result<Json<FeedRecord>, ErrorData> {
         self.tracked("update_feed", || async move {
             let ttl_patch = args
                 .freshness_ttl_secs
@@ -513,13 +563,16 @@ impl SyndicrateServer {
     async fn delete_feed(
         &self,
         Parameters(args): Parameters<FeedIdArgs>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
+    ) -> std::result::Result<Json<DeleteFeedResponse>, ErrorData> {
         self.tracked("delete_feed", || async move {
             let deleted = self.service.delete_feed(args.feed_id).await?;
             if !deleted {
                 return Err(SyndicrateError::NotFound(format!("feed {}", args.feed_id)));
             }
-            Ok(json!({ "deleted": true, "feed_id": args.feed_id }))
+            Ok(DeleteFeedResponse {
+                deleted: true,
+                feed_id: args.feed_id,
+            })
         })
         .await
     }
@@ -537,7 +590,7 @@ impl SyndicrateServer {
     async fn preview_feed(
         &self,
         Parameters(args): Parameters<PreviewFeedArgs>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
+    ) -> std::result::Result<Json<PreviewFeedResponse>, ErrorData> {
         self.tracked("preview_feed", || async move {
             let now = Utc::now().timestamp();
             let since = parse_since(args.since.as_deref(), now)?;
@@ -570,7 +623,7 @@ impl SyndicrateServer {
     async fn read_feed(
         &self,
         Parameters(args): Parameters<ReadFeedArgs>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
+    ) -> std::result::Result<Json<ReadFeedResponse>, ErrorData> {
         self.tracked("read_feed", || async move {
             let now = Utc::now().timestamp();
             let since = parse_since(args.since.as_deref(), now)?;
@@ -615,7 +668,7 @@ impl SyndicrateServer {
     async fn get_digest(
         &self,
         Parameters(args): Parameters<DigestArgs>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
+    ) -> std::result::Result<Json<DigestResponse>, ErrorData> {
         self.tracked("get_digest", || async move {
             let now = Utc::now().timestamp();
             let since_str = args.since.as_deref().unwrap_or("7d");
@@ -661,7 +714,7 @@ impl SyndicrateServer {
     async fn search_items(
         &self,
         Parameters(args): Parameters<SearchItemsArgs>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
+    ) -> std::result::Result<Json<SearchItemsResponse>, ErrorData> {
         self.tracked("search_items", || async move {
             let now = Utc::now().timestamp();
             let since = parse_since(args.since.as_deref(), now)?;
@@ -689,7 +742,10 @@ impl SyndicrateServer {
                     }
                 }
             }
-            Ok(json!({ "count": items.len(), "items": items }))
+            Ok(SearchItemsResponse {
+                count: items.len(),
+                items,
+            })
         })
         .await
     }
@@ -707,7 +763,7 @@ impl SyndicrateServer {
     async fn search_podcasts(
         &self,
         Parameters(args): Parameters<SearchPodcastsArgs>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
+    ) -> std::result::Result<Json<PodcastSearchToolResponse>, ErrorData> {
         self.tracked("search_podcasts", || async move {
             self.service
                 .search_podcasts(&args.query, args.max_results, args.force_refresh)
@@ -729,7 +785,7 @@ impl SyndicrateServer {
     async fn purge_cache(
         &self,
         Parameters(args): Parameters<PurgeCacheArgs>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
+    ) -> std::result::Result<Json<PurgeSummary>, ErrorData> {
         self.tracked("purge_cache", || async move {
             self.service.purge_cache(args.all).await
         })
@@ -746,7 +802,7 @@ impl SyndicrateServer {
             open_world_hint = false
         )
     )]
-    async fn get_stats(&self) -> std::result::Result<CallToolResult, ErrorData> {
+    async fn get_stats(&self) -> std::result::Result<Json<TelemetrySnapshot>, ErrorData> {
         self.tracked("get_stats", || async move { self.service.stats().await })
             .await
     }
@@ -764,7 +820,7 @@ impl SyndicrateServer {
     async fn load_skill(
         &self,
         Parameters(args): Parameters<LoadSkillArgs>,
-    ) -> std::result::Result<CallToolResult, ErrorData> {
+    ) -> std::result::Result<Json<LoadSkillResponse>, ErrorData> {
         self.tracked("load_skill", || async move {
             let target = args
                 .skill
@@ -774,22 +830,21 @@ impl SyndicrateServer {
 
             let Some(target) = target else {
                 let listed = self.skills.list_skills();
-                let skills: Vec<_> = listed
+                let skills: Vec<SkillSummary> = listed
                     .skills
                     .into_iter()
-                    .map(|s| {
-                        json!({
-                            "name": s.frontmatter.name,
-                            "uri": s.uri,
-                            "description": s.frontmatter.description,
-                            "resources": s.resources,
-                        })
+                    .map(|s| SkillSummary {
+                        name: s.frontmatter.name,
+                        uri: s.uri,
+                        description: s.frontmatter.description,
+                        resources: skill_resources_vec(s.resources),
                     })
                     .collect();
-                return Ok(json!({
-                    "count": skills.len(),
-                    "skills": skills,
-                }));
+                return Ok(LoadSkillResponse {
+                    count: Some(skills.len()),
+                    skills: Some(skills),
+                    ..Default::default()
+                });
             };
 
             if target.starts_with("skill://") {
@@ -798,22 +853,24 @@ impl SyndicrateServer {
                         SyndicrateError::NotFound(format!("skill resource '{}'", got.skill.uri))
                     })?;
                     let (content, _mime) = extract_skill_resource_text(res)?;
-                    return Ok(json!({
-                        "name": got.skill.frontmatter.name,
-                        "uri": got.skill.uri,
-                        "frontmatter": got.skill.frontmatter,
-                        "content": content,
-                        "resources": got.skill.resources,
-                    }));
+                    return Ok(LoadSkillResponse {
+                        name: Some(got.skill.frontmatter.name.clone()),
+                        uri: Some(got.skill.uri),
+                        frontmatter: Some(got.skill.frontmatter),
+                        content: Some(content),
+                        resources: Some(skill_resources_vec(got.skill.resources)),
+                        ..Default::default()
+                    });
                 }
 
                 if let Some(res) = self.skills.read_resource(target) {
                     let (content, mime_type) = extract_skill_resource_text(res)?;
-                    return Ok(json!({
-                        "uri": target,
-                        "mime_type": mime_type,
-                        "content": content,
-                    }));
+                    return Ok(LoadSkillResponse {
+                        uri: Some(target.to_string()),
+                        mime_type,
+                        content: Some(content),
+                        ..Default::default()
+                    });
                 }
 
                 return Err(SyndicrateError::NotFound(format!(
@@ -837,13 +894,14 @@ impl SyndicrateServer {
             })?;
             let (content, _mime) = extract_skill_resource_text(res)?;
 
-            Ok(json!({
-                "name": skill.frontmatter.name,
-                "uri": skill.uri,
-                "frontmatter": skill.frontmatter,
-                "content": content,
-                "resources": skill.resources,
-            }))
+            Ok(LoadSkillResponse {
+                name: Some(skill.frontmatter.name.clone()),
+                uri: Some(skill.uri),
+                frontmatter: Some(skill.frontmatter),
+                content: Some(content),
+                resources: Some(skill_resources_vec(skill.resources)),
+                ..Default::default()
+            })
         })
         .await
     }
