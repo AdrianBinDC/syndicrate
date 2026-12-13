@@ -37,10 +37,11 @@ Use `search_items` to search across cached content:
 
 ## Search Syntax & Matching Behavior
 
-`syndicrate` sanitizes search queries by splitting on whitespace, stripping double quotes (`"`), and matching every token as an implicit `AND` term across the FTS5 index:
+`syndicrate` sanitizes search queries into safe FTS5 expressions, matching every term or quoted phrase as an implicit `AND` across the FTS5 index:
 
 - **Multiple keywords**: `rust async` matches items containing both `rust` and `async` across `title`, `summary`, `content_text`, or `author`
-- **No raw boolean or wildcard operators**: Words like `AND`, `OR`, `NOT`, `*`, and quotes are treated as literal search tokens rather than FTS5 operators—keep queries to plain keywords so you don't accidentally require literal `"OR"` or `"NOT"` in results
+- **Exact phrase matching**: Wrap words in balanced double quotes—such as `"borrow checker"` or `"machine learning" rust`—to match that exact contiguous word sequence (mixing phrases and unquoted keywords is supported). An unmatched `"` safely falls back to plain keyword matching
+- **No raw boolean, wildcard, or column operators**: Words and syntax like `AND`, `OR`, `NOT`, `NEAR`, `*`, and `title:foo` are treated as literal search tokens (both inside and outside quotes) rather than FTS5 operators—keep queries to plain keywords and quoted phrases so you don't accidentally require literal `"OR"` or `"NOT"` in results
 - **Content coverage**: Full `content_text` is always indexed and searched even when `include_content` is `false`
 - **Timestamps**: Returned items include both numeric `published_at` and RFC3339 UTC `published_at_iso`
 
@@ -82,7 +83,7 @@ Use `since` and `until` to filter by publication date:
 
 ## Best Practices
 
-1. **Use plain keywords**: Stick to 2–4 specific content words instead of boolean operators (`OR`/`NOT`) or wildcards (`*`)
+1. **Use plain keywords and quoted phrases**: Stick to 2–4 specific content words or balanced double-quoted phrases (e.g., `"borrow checker"`) instead of boolean operators (`OR`/`NOT`), wildcards (`*`), or column prefixes (`title:`)
 2. **Combine filters**: Pair `query` with `feed_id`, `tag`, `since`, and `until` to narrow results
 3. **Keep responses compact**: Leave `include_content: false` while scanning matches, then fetch specific feeds/items with `include_content: true` only when full article text is needed
 4. **Use pagination**: Advance `offset` with `limit` to page through larger result sets
