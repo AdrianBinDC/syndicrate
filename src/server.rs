@@ -5,12 +5,15 @@ use chrono::{DateTime, NaiveDate, Utc};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{
-    CacheScope, DiscoverResult, GetSkillRequestParams, GetSkillResult, Implementation,
-    ListResourceTemplatesResult, ListResourcesResult, ListSkillsResult, ListToolsResult,
-    PaginatedRequestParams, ProgressNotificationParam, ReadResourceDirectoryRequestParams,
-    ReadResourceDirectoryResult, ReadResourceRequestParams, ReadResourceResponse,
-    ReadResourceResult, Resource, ResourceContents, ResourceTemplate, ServerCapabilities,
-    ServerConfig, SkillFrontmatter, SkillResource, SkillResources,
+    CacheScope, CompleteRequestParams, CompleteResult, CompletionInfo, DiscoverResult,
+    GetPromptRequestParams, GetPromptResponse, GetPromptResult, GetSkillRequestParams,
+    GetSkillResult, Implementation, ListPromptsResult, ListResourceTemplatesResult,
+    ListResourcesResult, ListSkillsResult, ListToolsResult, PaginatedRequestParams,
+    ProgressNotificationParam, Prompt, PromptArgument, PromptMessage,
+    ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult, ReadResourceRequestParams,
+    ReadResourceResponse, ReadResourceResult, Reference, Resource, ResourceContents,
+    ResourceTemplate, Role, ServerCapabilities, ServerConfig, SkillFrontmatter, SkillResource,
+    SkillResources,
 };
 use rmcp::service::RequestContext;
 use rmcp::{tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler};
@@ -955,6 +958,8 @@ impl ServerHandler for SyndicrateServer {
         let capabilities = ServerCapabilities::builder()
             .enable_tools()
             .enable_resources()
+            .enable_prompts()
+            .enable_completions()
             .enable_skills_with_directory_read()
             .build();
         let server_info = Implementation::new(env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"))
@@ -1122,6 +1127,211 @@ impl ServerHandler for SyndicrateServer {
                 .with_cache_scope(CacheScope::Private),
         ))
     }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<ListPromptsResult, ErrorData> {
+        let prompts = vec![
+            Prompt::new(
+                "daily-briefing",
+                Some("Summarize recent articles and podcast episodes across your subscriptions"),
+                Some(vec![
+                    PromptArgument::new("tag")
+                        .with_description("Optional subscription tag to filter by")
+                        .with_required(false),
+                    PromptArgument::new("since")
+                        .with_description("Optional time window (e.g. 24h, 48h, 7d, 14d, 30d)")
+                        .with_required(false),
+                ]),
+            )
+            .with_title("Daily Feed Briefing"),
+            Prompt::new(
+                "podcast-roundup",
+                Some("Discover podcasts or summarize recent episodes, transcripts, and guests"),
+                Some(vec![
+                    PromptArgument::new("topic")
+                        .with_description("Optional topic to discover new podcasts for")
+                        .with_required(false),
+                    PromptArgument::new("tag")
+                        .with_description("Optional subscription tag to filter episodes by")
+                        .with_required(false),
+                ]),
+            )
+            .with_title("Podcast Roundup"),
+            Prompt::new(
+                "topic-deep-dive",
+                Some("Search cached feeds and synthesize a structured briefing on a topic"),
+                Some(vec![
+                    PromptArgument::new("query")
+                        .with_description("Topic or keywords to search for")
+                        .with_required(true),
+                    PromptArgument::new("tag")
+                        .with_description("Optional subscription tag to filter by")
+                        .with_required(false),
+                    PromptArgument::new("since")
+                        .with_description("Optional time window (e.g. 24h, 48h, 7d, 14d, 30d)")
+                        .with_required(false),
+                ]),
+            )
+            .with_title("Topic Deep Dive"),
+        ];
+        Ok(ListPromptsResult::with_all_items(prompts))
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<GetPromptResponse, ErrorData> {
+        let args = request.arguments.as_ref();
+        let (description, prompt_text) = match request.name.as_str() {
+            "daily-briefing" => {
+                let tag = prompt_arg(args, "tag");
+                let since = prompt_arg(args, "since").unwrap_or_else(|| "24h".to_string());
+                let filter_note = match tag {
+                    Some(t) => format!("with `tag` = \"{t}\" and `since` = \"{since}\""),
+                    None => format!("with `since` = \"{since}\" (across all subscriptions)"),
+                };
+                let text = format!(
+                    "Prepare a concise daily briefing of recent articles and podcast episodes. \
+                     Call `get_digest` {filter_note}. Group key updates by topic or feed, \
+                     highlight notable episodes or releases, and use `read_feed` or `search_items` \
+                     when you need full item details."
+                );
+                ("Daily Feed Briefing", text)
+            }
+            "podcast-roundup" => {
+                let topic = prompt_arg(args, "topic");
+                let tag = prompt_arg(args, "tag");
+                let mut steps = Vec::new();
+                if let Some(t) = topic {
+                    steps.push(format!(
+                        "Use `search_podcasts` to discover podcasts matching \"{t}\" and `preview_feed` to inspect promising candidates."
+                    ));
+                }
+                let digest_scope = match tag {
+                    Some(t) => format!("filtered by `tag` = \"{t}\""),
+                    None => "across subscribed podcast feeds".to_string(),
+                };
+                steps.push(format!(
+                    "Call `get_digest` ({digest_scope}) and `read_feed` to summarize recent episodes, highlighting transcripts, chapters, and guests."
+                ));
+                if steps.len() == 1 {
+                    steps.push(
+                        "Optionally use `search_podcasts` and `preview_feed` if you want to recommend related shows."
+                            .to_string(),
+                    );
+                }
+                ("Podcast Roundup", steps.join(" "))
+            }
+            "topic-deep-dive" => {
+                let query = prompt_arg(args, "query").ok_or_else(|| {
+                    ErrorData::invalid_params(
+                        "missing required argument 'query' for prompt 'topic-deep-dive'",
+                        None,
+                    )
+                })?;
+                let tag = prompt_arg(args, "tag");
+                let since = prompt_arg(args, "since");
+                let mut filters = vec![format!("`query` = \"{query}\"")];
+                if let Some(t) = tag {
+                    filters.push(format!("`tag` = \"{t}\""));
+                }
+                if let Some(s) = since {
+                    filters.push(format!("`since` = \"{s}\""));
+                }
+                let text = format!(
+                    "Synthesize a structured briefing on \"{query}\". Call `search_items` with {}, \
+                     use `get_digest` and `read_feed` for surrounding feed context, and optionally \
+                     `search_podcasts` or `preview_feed` for related podcast coverage. Organize the \
+                     briefing into key themes, notable sources, and open questions.",
+                    filters.join(", ")
+                );
+                ("Topic Deep Dive", text)
+            }
+            _ => {
+                return Err(ErrorData::invalid_params(
+                    format!("unknown prompt '{}'", request.name),
+                    None,
+                ));
+            }
+        };
+
+        let result = GetPromptResult::new(vec![PromptMessage::new_text(Role::User, prompt_text)])
+            .with_description(description);
+        Ok(GetPromptResponse::Complete(result))
+    }
+
+    async fn complete(
+        &self,
+        request: CompleteRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> std::result::Result<CompleteResult, ErrorData> {
+        let prefix = request.argument.value.as_str();
+        let completion = match &request.r#ref {
+            Reference::Prompt(p) => match (p.name.as_str(), request.argument.name.as_str()) {
+                ("daily-briefing" | "podcast-roundup" | "topic-deep-dive", "tag") => {
+                    let prefix_lower = prefix.to_ascii_lowercase();
+                    let tags = self.service.list_tags().await?;
+                    let matches: Vec<String> = tags
+                        .into_iter()
+                        .filter(|t| t.to_ascii_lowercase().starts_with(&prefix_lower))
+                        .collect();
+                    build_completion_info(matches)?
+                }
+                ("daily-briefing" | "topic-deep-dive", "since") => {
+                    const SINCE_PRESETS: [&str; 5] = ["24h", "48h", "7d", "14d", "30d"];
+                    let prefix_lower = prefix.to_ascii_lowercase();
+                    let matches: Vec<String> = SINCE_PRESETS
+                        .iter()
+                        .filter(|preset| preset.to_ascii_lowercase().starts_with(&prefix_lower))
+                        .map(|preset| (*preset).to_string())
+                        .collect();
+                    build_completion_info(matches)?
+                }
+                _ => CompletionInfo::default(),
+            },
+            Reference::Resource(r) => {
+                if r.uri == "rss://feeds/{id}/items" && request.argument.name == "id" {
+                    let feeds = self.service.list_feeds(None, None).await?;
+                    let matches: Vec<String> = feeds
+                        .into_iter()
+                        .map(|f| f.id.to_string())
+                        .filter(|id| id.starts_with(prefix))
+                        .collect();
+                    build_completion_info(matches)?
+                } else {
+                    CompletionInfo::default()
+                }
+            }
+            _ => CompletionInfo::default(),
+        };
+        Ok(CompleteResult::new(completion))
+    }
+}
+
+fn prompt_arg(
+    arguments: Option<&serde_json::Map<String, serde_json::Value>>,
+    key: &str,
+) -> Option<String> {
+    arguments
+        .and_then(|map| map.get(key))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn build_completion_info(
+    mut matches: Vec<String>,
+) -> std::result::Result<CompletionInfo, ErrorData> {
+    let total = u32::try_from(matches.len()).ok();
+    let has_more = matches.len() > CompletionInfo::MAX_VALUES;
+    matches.truncate(CompletionInfo::MAX_VALUES);
+    CompletionInfo::with_pagination(matches, total, has_more)
+        .map_err(|e| ErrorData::internal_error(e, None))
 }
 
 #[cfg(test)]
