@@ -114,7 +114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ticker.tick().await; // skip immediate tick
             loop {
                 ticker.tick().await;
-                if let Err(err) = sweep_service.evict_expired_internal() {
+                if let Err(err) = sweep_service.evict_expired_internal().await {
                     warn!(error = %err, "scheduled cache retention sweep failed");
                 }
             }

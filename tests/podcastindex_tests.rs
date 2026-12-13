@@ -303,6 +303,7 @@ async fn podcastindex_feed_and_episode_lookup_caches_podcasting_2_0_fields() {
                 ..Default::default()
             },
         )
+        .await
         .unwrap();
     assert_eq!(updated.podcastindex_id, None);
 }

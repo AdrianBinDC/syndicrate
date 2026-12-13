@@ -438,7 +438,8 @@ impl SyndicrateServer {
         self.tracked("list_feeds", || async move {
             let feeds = self
                 .service
-                .list_feeds(args.tag.as_deref(), args.feed_type.as_deref())?;
+                .list_feeds(args.tag.as_deref(), args.feed_type.as_deref())
+                .await?;
             Ok(json!({ "count": feeds.len(), "feeds": feeds }))
         })
         .await
@@ -458,10 +459,9 @@ impl SyndicrateServer {
         &self,
         Parameters(args): Parameters<FeedIdArgs>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
-        self.tracked(
-            "get_feed",
-            || async move { self.service.get_feed(args.feed_id) },
-        )
+        self.tracked("get_feed", || async move {
+            self.service.get_feed(args.feed_id).await
+        })
         .await
     }
 
@@ -483,17 +483,19 @@ impl SyndicrateServer {
             let ttl_patch = args
                 .freshness_ttl_secs
                 .map(|v| if v == 0 { None } else { Some(v) });
-            self.service.update_feed(
-                args.feed_id,
-                UpdateFeedPatch {
-                    url: args.url,
-                    title: args.title,
-                    description: args.description.map(Some),
-                    feed_type: args.feed_type,
-                    tags: args.tags,
-                    freshness_ttl_secs: ttl_patch,
-                },
-            )
+            self.service
+                .update_feed(
+                    args.feed_id,
+                    UpdateFeedPatch {
+                        url: args.url,
+                        title: args.title,
+                        description: args.description.map(Some),
+                        feed_type: args.feed_type,
+                        tags: args.tags,
+                        freshness_ttl_secs: ttl_patch,
+                    },
+                )
+                .await
         })
         .await
     }
@@ -513,7 +515,7 @@ impl SyndicrateServer {
         Parameters(args): Parameters<FeedIdArgs>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
         self.tracked("delete_feed", || async move {
-            let deleted = self.service.delete_feed(args.feed_id)?;
+            let deleted = self.service.delete_feed(args.feed_id).await?;
             if !deleted {
                 return Err(SyndicrateError::NotFound(format!("feed {}", args.feed_id)));
             }
@@ -665,15 +667,18 @@ impl SyndicrateServer {
             let since = parse_since(args.since.as_deref(), now)?;
             let until = parse_until(args.until.as_deref(), now)?;
             validate_time_range(since, until)?;
-            let mut items = self.service.search_items(
-                &args.query,
-                args.feed_id,
-                args.tag.as_deref(),
-                since,
-                until,
-                args.limit,
-                args.offset,
-            )?;
+            let mut items = self
+                .service
+                .search_items(
+                    &args.query,
+                    args.feed_id,
+                    args.tag.as_deref(),
+                    since,
+                    until,
+                    args.limit,
+                    args.offset,
+                )
+                .await?;
             if !args.include_content || !args.include_summary {
                 for entry in &mut items {
                     if !args.include_content {
@@ -726,7 +731,7 @@ impl SyndicrateServer {
         Parameters(args): Parameters<PurgeCacheArgs>,
     ) -> std::result::Result<CallToolResult, ErrorData> {
         self.tracked("purge_cache", || async move {
-            self.service.purge_cache(args.all)
+            self.service.purge_cache(args.all).await
         })
         .await
     }
@@ -742,7 +747,7 @@ impl SyndicrateServer {
         )
     )]
     async fn get_stats(&self) -> std::result::Result<CallToolResult, ErrorData> {
-        self.tracked("get_stats", || async move { self.service.stats() })
+        self.tracked("get_stats", || async move { self.service.stats().await })
             .await
     }
 
@@ -900,7 +905,7 @@ impl ServerHandler for SyndicrateServer {
                 .with_mime_type("application/json"),
         ];
 
-        if let Ok(feeds) = self.service.list_feeds(None, None) {
+        if let Ok(feeds) = self.service.list_feeds(None, None).await {
             for feed in feeds {
                 resources.push(
                     Resource::new(
@@ -948,10 +953,10 @@ impl ServerHandler for SyndicrateServer {
         }
 
         let payload = if uri == "rss://feeds" {
-            let feeds = self.service.list_feeds(None, None)?;
+            let feeds = self.service.list_feeds(None, None).await?;
             serde_json::to_string(&json!({ "count": feeds.len(), "feeds": feeds }))
         } else if uri == "rss://stats" {
-            let stats = self.service.stats()?;
+            let stats = self.service.stats().await?;
             serde_json::to_string(&stats)
         } else if let Some(rest) = uri
             .strip_prefix("rss://feeds/")
