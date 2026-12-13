@@ -7,10 +7,10 @@ use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{
     CacheScope, DiscoverResult, GetSkillRequestParams, GetSkillResult, Implementation,
     ListResourceTemplatesResult, ListResourcesResult, ListSkillsResult, ListToolsResult,
-    PaginatedRequestParams, ReadResourceDirectoryRequestParams, ReadResourceDirectoryResult,
-    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
-    ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig, SkillFrontmatter,
-    SkillResource, SkillResources,
+    PaginatedRequestParams, ProgressNotificationParam, ReadResourceDirectoryRequestParams,
+    ReadResourceDirectoryResult, ReadResourceRequestParams, ReadResourceResponse,
+    ReadResourceResult, Resource, ResourceContents, ResourceTemplate, ServerCapabilities,
+    ServerConfig, SkillFrontmatter, SkillResource, SkillResources,
 };
 use rmcp::service::RequestContext;
 use rmcp::{tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler};
@@ -676,6 +676,7 @@ impl SyndicrateServer {
     )]
     async fn get_digest(
         &self,
+        context: RequestContext<RoleServer>,
         Parameters(args): Parameters<DigestArgs>,
     ) -> std::result::Result<Json<DigestResponse>, ErrorData> {
         self.tracked("get_digest", || async move {
@@ -684,17 +685,44 @@ impl SyndicrateServer {
             let since = parse_since(Some(since_str), now)?;
             let until = parse_until(args.until.as_deref(), now)?;
             validate_time_range(since, until)?;
-            let mut digest = self
-                .service
-                .get_digest(
+
+            let progress_token = context.meta.get_progress_token();
+            let peer = context.peer.clone();
+            let ct = context.ct.clone();
+
+            let (tx, forwarder) = if let Some(token) = progress_token {
+                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(usize, usize)>();
+                let handle = tokio::spawn(async move {
+                    while let Some((completed, total)) = rx.recv().await {
+                        let param = ProgressNotificationParam::new(token.clone(), completed as f64)
+                            .with_total(total as f64)
+                            .with_message(format!("Refreshed {completed}/{total} stale feeds"));
+                        let _ = peer.notify_progress(param).await;
+                    }
+                });
+                (Some(tx), Some(handle))
+            } else {
+                (None, None)
+            };
+
+            let digest_result = tokio::select! {
+                _ = ct.cancelled() => Err(SyndicrateError::Cancelled),
+                res = self.service.get_digest_with_progress(
                     args.tag.as_deref(),
                     since,
                     until,
                     args.limit,
                     args.offset,
                     args.refresh_stale,
-                )
-                .await?;
+                    tx.clone(),
+                ) => res,
+            };
+            drop(tx);
+            if let Some(handle) = forwarder {
+                let _ = handle.await;
+            }
+
+            let mut digest = digest_result?;
             if !args.include_content || !args.include_summary {
                 for entry in &mut digest.items {
                     if !args.include_content {
