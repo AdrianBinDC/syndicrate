@@ -35,7 +35,14 @@ Use `get_digest` to build a chronological digest of recent updates across all su
 - `summary_max_chars`: Maximum characters per item summary in digest responses (default: `280`; set to `0` for the full stored summary up to 1000 chars). Ignored when `include_summary` is `false`
 - `include_content`: Include full `content_text` (default: `false`)
 
-Returned items include both numeric `published_at` and RFC3339 UTC `published_at_iso` timestamps.
+Returned items include both numeric `published_at` and RFC3339 UTC `published_at_iso` timestamps. The response also includes `total` (total matching items in the window) and `has_more` (`true` when `offset + items.len() < total`).
+
+## Pagination
+
+`get_digest` defaults to `limit: 30` (max `200`). Check `has_more` and `total` on every response rather than assuming all items in the window were returned:
+
+- If `has_more` is `true`, request subsequent pages by advancing `offset` (for example, `offset: 30`, `60`, …) until `has_more` is `false`.
+- Pass `refresh_stale: false` on follow-up pages so already-refreshed feeds are not re-checked mid-pagination.
 
 ## Time Window Formats
 
@@ -71,7 +78,7 @@ Use `include_summary`, `summary_max_chars`, and `include_content` to control res
 
 1. **Use appropriate time windows**: Shorter windows (`24h`, `7d`) for daily digests, longer windows (`30d`, `90d`) for weekly/monthly reviews
 2. **Use tags to focus**: Filter by `tag` to see updates from specific topics
-3. **Set reasonable limits**: Use `limit` and `offset` to paginate cleanly
+3. **Check `has_more` and `total` when paginating**: Advance `offset` with `refresh_stale: false` on follow-up pages until `has_more` is `false` so busy windows are never silently truncated
 4. **Use `refresh_stale: false` for speed**: Skip refreshing stale feeds when you only want cached content
 5. **Combine with `search_items`**: Use `search_items` for keyword search and `get_digest` for chronological updates
 

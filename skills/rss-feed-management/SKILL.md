@@ -48,7 +48,7 @@ Use `list_feeds` to see all subscribed feeds, or `get_feed` to inspect a single 
 
 ## Reading Feed Items
 
-Use `read_feed` to browse paginated items for a single feed (cache-first within freshness TTL, with conditional `ETag`/`Last-Modified` `304 Not Modified` refresh when stale):
+Use `read_feed` to browse paginated items for a single feed (cache-first within freshness TTL, with conditional `ETag`/`Last-Modified` `304 Not Modified` refresh when stale). The response includes `total` and `has_more`; advance `offset` until `has_more` is `false` when reading through all matching items:
 
 ```json
 {
