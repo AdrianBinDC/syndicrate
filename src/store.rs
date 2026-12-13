@@ -63,6 +63,10 @@ CREATE TABLE IF NOT EXISTS items (
 CREATE INDEX IF NOT EXISTS idx_items_feed_pub ON items(feed_id, published_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_items_pub ON items(published_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_items_cached_at ON items(cached_at);
+CREATE INDEX IF NOT EXISTS idx_items_effective_pub
+    ON items(COALESCE(published_at, cached_at) DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_items_feed_effective_pub
+    ON items(feed_id, COALESCE(published_at, cached_at) DESC, id DESC);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
     title,
@@ -280,7 +284,11 @@ impl Store {
         // Upgrade legacy unconditional `items_au` trigger so FTS5 only
         // re-indexes when indexed text columns actually change.
         conn.execute_batch(
-            "DROP TRIGGER IF EXISTS items_au;
+            "CREATE INDEX IF NOT EXISTS idx_items_effective_pub
+                 ON items(COALESCE(published_at, cached_at) DESC, id DESC);
+             CREATE INDEX IF NOT EXISTS idx_items_feed_effective_pub
+                 ON items(feed_id, COALESCE(published_at, cached_at) DESC, id DESC);
+             DROP TRIGGER IF EXISTS items_au;
              CREATE TRIGGER items_au AFTER UPDATE ON items
              WHEN old.title IS NOT new.title
                OR old.summary IS NOT new.summary
@@ -648,6 +656,8 @@ impl Store {
     ) -> Result<Vec<ItemRecord>> {
         let limit = limit.min(200) as i64;
         let offset = offset as i64;
+        let since_bound = since.unwrap_or(i64::MIN);
+        let until_bound = until.unwrap_or(i64::MAX);
 
         let mut stmt = self.conn.prepare(
             "SELECT id, feed_id, guid, title, link, author, summary, content_text,
@@ -655,13 +665,16 @@ impl Store {
                     chapters_url, transcripts_json, persons_json, season, episode_number, cached_at
              FROM items
              WHERE feed_id = ?1
-               AND (?2 IS NULL OR COALESCE(published_at, cached_at) >= ?2)
-               AND (?3 IS NULL OR COALESCE(published_at, cached_at) <= ?3)
+               AND COALESCE(published_at, cached_at) >= ?2
+               AND COALESCE(published_at, cached_at) <= ?3
              ORDER BY COALESCE(published_at, cached_at) DESC, id DESC
              LIMIT ?4 OFFSET ?5",
         )?;
 
-        let rows = stmt.query_map(params![feed_id, since, until, limit, offset], row_to_item)?;
+        let rows = stmt.query_map(
+            params![feed_id, since_bound, until_bound, limit, offset],
+            row_to_item,
+        )?;
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
@@ -676,6 +689,8 @@ impl Store {
         let normalized_tag = tag.map(normalize_tag).filter(|t| !t.is_empty());
         let limit = limit.min(200) as i64;
         let offset = offset as i64;
+        let since_bound = since.unwrap_or(i64::MIN);
+        let until_bound = until.unwrap_or(i64::MAX);
 
         let raw: Vec<(ItemRecord, String)> = if let Some(t) = normalized_tag {
             let mut stmt = self.conn.prepare(
@@ -687,14 +702,15 @@ impl Store {
                  JOIN feeds f ON f.id = i.feed_id
                  JOIN feed_tags ft ON ft.feed_id = f.id
                  WHERE ft.tag = ?1
-                   AND (?2 IS NULL OR COALESCE(i.published_at, i.cached_at) >= ?2)
-                   AND (?3 IS NULL OR COALESCE(i.published_at, i.cached_at) <= ?3)
+                   AND COALESCE(i.published_at, i.cached_at) >= ?2
+                   AND COALESCE(i.published_at, i.cached_at) <= ?3
                  ORDER BY COALESCE(i.published_at, i.cached_at) DESC, i.id DESC
                  LIMIT ?4 OFFSET ?5",
             )?;
-            let rows = stmt.query_map(params![t, since, until, limit, offset], |r| {
-                Ok((row_to_item(r)?, r.get::<_, String>(18)?))
-            })?;
+            let rows = stmt
+                .query_map(params![t, since_bound, until_bound, limit, offset], |r| {
+                    Ok((row_to_item(r)?, r.get::<_, String>(18)?))
+                })?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         } else {
             let mut stmt = self.conn.prepare(
@@ -704,12 +720,12 @@ impl Store {
                         i.season, i.episode_number, i.cached_at, f.title
                  FROM items i
                  JOIN feeds f ON f.id = i.feed_id
-                 WHERE (?1 IS NULL OR COALESCE(i.published_at, i.cached_at) >= ?1)
-                   AND (?2 IS NULL OR COALESCE(i.published_at, i.cached_at) <= ?2)
+                 WHERE COALESCE(i.published_at, i.cached_at) >= ?1
+                   AND COALESCE(i.published_at, i.cached_at) <= ?2
                  ORDER BY COALESCE(i.published_at, i.cached_at) DESC, i.id DESC
                  LIMIT ?3 OFFSET ?4",
             )?;
-            let rows = stmt.query_map(params![since, until, limit, offset], |r| {
+            let rows = stmt.query_map(params![since_bound, until_bound, limit, offset], |r| {
                 Ok((row_to_item(r)?, r.get::<_, String>(18)?))
             })?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
@@ -1622,5 +1638,187 @@ mod tests {
             .unwrap();
         let delta = store.conn.total_changes() - before;
         assert_eq!(delta, 1);
+
+        for idx_name in ["idx_items_effective_pub", "idx_items_feed_effective_pub"] {
+            let exists: i64 = store
+                .conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?1",
+                    params![idx_name],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, 1, "expected migrated DB to have index {idx_name}");
+        }
+    }
+
+    #[test]
+    fn digest_and_list_items_use_effective_pub_expression_indexes() {
+        let store = Store::open_in_memory().unwrap();
+        let f1 = store
+            .create_feed(
+                sample_feed("https://a.example/rss", "Feed A", &["rust"]),
+                100,
+            )
+            .unwrap();
+        let f2 = store
+            .create_feed(
+                sample_feed("https://b.example/rss", "Feed B", &["news"]),
+                100,
+            )
+            .unwrap();
+
+        // Mix of explicit published_at and published_at = None (falling back to cached_at).
+        store
+            .upsert_items(
+                f1.id,
+                &[
+                    NewItem {
+                        guid: "a-pub-1000".into(),
+                        title: "A Pub 1000".into(),
+                        published_at: Some(1_000),
+                        ..Default::default()
+                    },
+                    NewItem {
+                        guid: "a-none-1500".into(),
+                        title: "A None 1500".into(),
+                        published_at: None,
+                        ..Default::default()
+                    },
+                ],
+                1_500,
+            )
+            .unwrap();
+        store
+            .upsert_items(
+                f2.id,
+                &[NewItem {
+                    guid: "b-pub-2000".into(),
+                    title: "B Pub 2000".into(),
+                    published_at: Some(2_000),
+                    ..Default::default()
+                }],
+                1_200,
+            )
+            .unwrap();
+
+        let explain = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> String {
+            let mut stmt = store
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap();
+            let lines: Vec<String> = stmt
+                .query_map(p, |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<std::result::Result<Vec<_>, _>>()
+                .unwrap();
+            lines.join("\n")
+        };
+
+        // 1. Untagged list_digest
+        let untagged_plan = explain(
+            "SELECT i.id, i.feed_id, i.guid, i.title, i.link, i.author, i.summary,
+                    i.content_text, i.published_at, i.audio_url, i.audio_mime,
+                    i.duration_secs, i.chapters_url, i.transcripts_json, i.persons_json,
+                    i.season, i.episode_number, i.cached_at, f.title
+             FROM items i
+             JOIN feeds f ON f.id = i.feed_id
+             WHERE COALESCE(i.published_at, i.cached_at) >= ?1
+               AND COALESCE(i.published_at, i.cached_at) <= ?2
+             ORDER BY COALESCE(i.published_at, i.cached_at) DESC, i.id DESC
+             LIMIT ?3 OFFSET ?4",
+            &[&i64::MIN, &i64::MAX, &20i64, &0i64],
+        );
+        assert!(
+            untagged_plan.contains("idx_items_effective_pub"),
+            "expected untagged list_digest to use idx_items_effective_pub, got:\n{untagged_plan}"
+        );
+        assert!(
+            !untagged_plan.contains("SCAN i") && !untagged_plan.contains("SCAN items"),
+            "unexpected table scan in untagged list_digest plan:\n{untagged_plan}"
+        );
+        assert!(
+            !untagged_plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "unexpected temp B-tree sort in untagged list_digest plan:\n{untagged_plan}"
+        );
+
+        // 2. list_items
+        let list_items_plan = explain(
+            "SELECT id, feed_id, guid, title, link, author, summary, content_text,
+                    published_at, audio_url, audio_mime, duration_secs,
+                    chapters_url, transcripts_json, persons_json, season, episode_number, cached_at
+             FROM items
+             WHERE feed_id = ?1
+               AND COALESCE(published_at, cached_at) >= ?2
+               AND COALESCE(published_at, cached_at) <= ?3
+             ORDER BY COALESCE(published_at, cached_at) DESC, id DESC
+             LIMIT ?4 OFFSET ?5",
+            &[&f1.id, &i64::MIN, &i64::MAX, &20i64, &0i64],
+        );
+        assert!(
+            list_items_plan.contains("idx_items_feed_effective_pub"),
+            "expected list_items to use idx_items_feed_effective_pub, got:\n{list_items_plan}"
+        );
+        assert!(
+            !list_items_plan.contains("SCAN items"),
+            "unexpected table scan in list_items plan:\n{list_items_plan}"
+        );
+        assert!(
+            !list_items_plan.contains("USE TEMP B-TREE FOR ORDER BY"),
+            "unexpected temp B-tree sort in list_items plan:\n{list_items_plan}"
+        );
+
+        // 3. Tagged list_digest
+        let tagged_plan = explain(
+            "SELECT i.id, i.feed_id, i.guid, i.title, i.link, i.author, i.summary,
+                    i.content_text, i.published_at, i.audio_url, i.audio_mime,
+                    i.duration_secs, i.chapters_url, i.transcripts_json, i.persons_json,
+                    i.season, i.episode_number, i.cached_at, f.title
+             FROM items i
+             JOIN feeds f ON f.id = i.feed_id
+             JOIN feed_tags ft ON ft.feed_id = f.id
+             WHERE ft.tag = ?1
+               AND COALESCE(i.published_at, i.cached_at) >= ?2
+               AND COALESCE(i.published_at, i.cached_at) <= ?3
+             ORDER BY COALESCE(i.published_at, i.cached_at) DESC, i.id DESC
+             LIMIT ?4 OFFSET ?5",
+            &[&"rust", &i64::MIN, &i64::MAX, &20i64, &0i64],
+        );
+        assert!(
+            !tagged_plan.contains("SCAN i") && !tagged_plan.contains("SCAN items"),
+            "unexpected table scan in tagged list_digest plan:\n{tagged_plan}"
+        );
+        assert!(
+            tagged_plan.contains("idx_items_feed_effective_pub")
+                || tagged_plan.contains("idx_items_effective_pub"),
+            "expected tagged list_digest to use effective_pub index, got:\n{tagged_plan}"
+        );
+
+        // Verify ordering and since/until filtering with published_at: None fallback.
+        let all_digest = store.list_digest(None, None, None, 10, 0).unwrap();
+        let guids: Vec<&str> = all_digest.iter().map(|d| d.item.guid.as_str()).collect();
+        assert_eq!(guids, vec!["b-pub-2000", "a-none-1500", "a-pub-1000"]);
+
+        let bounded_digest = store
+            .list_digest(None, Some(1_200), Some(1_600), 10, 0)
+            .unwrap();
+        assert_eq!(bounded_digest.len(), 1);
+        assert_eq!(bounded_digest[0].item.guid, "a-none-1500");
+
+        let tagged_digest = store
+            .list_digest(Some("rust"), Some(1_000), Some(1_500), 10, 0)
+            .unwrap();
+        let tagged_guids: Vec<&str> = tagged_digest.iter().map(|d| d.item.guid.as_str()).collect();
+        assert_eq!(tagged_guids, vec!["a-none-1500", "a-pub-1000"]);
+
+        let f1_all = store.list_items(f1.id, 10, 0, None, None).unwrap();
+        let f1_guids: Vec<&str> = f1_all.iter().map(|i| i.guid.as_str()).collect();
+        assert_eq!(f1_guids, vec!["a-none-1500", "a-pub-1000"]);
+
+        let f1_bounded = store
+            .list_items(f1.id, 10, 0, Some(1_100), Some(1_500))
+            .unwrap();
+        assert_eq!(f1_bounded.len(), 1);
+        assert_eq!(f1_bounded[0].guid, "a-none-1500");
     }
 }
