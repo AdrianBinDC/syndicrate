@@ -1989,3 +1989,132 @@ async fn mcp_cache_hints_and_deterministic_tool_ordering() {
     let _ = client.cancel().await;
     let _ = server_handle.await;
 }
+
+#[derive(Clone, Default)]
+struct RecordingProgressClient {
+    notifications: Arc<tokio::sync::Mutex<Vec<rmcp::model::ProgressNotificationParam>>>,
+}
+
+impl rmcp::ClientHandler for RecordingProgressClient {
+    async fn on_progress(
+        &self,
+        params: rmcp::model::ProgressNotificationParam,
+        _context: rmcp::service::NotificationContext<rmcp::RoleClient>,
+    ) {
+        self.notifications.lock().await.push(params);
+    }
+}
+
+#[tokio::test]
+async fn get_digest_emits_mcp_progress_notifications_for_stale_feeds() {
+    use rmcp::model::{ClientRequest, Request, ServerResult};
+    use rmcp::service::PeerRequestOptions;
+    use rmcp::ServiceExt as RmcpServiceExt;
+
+    let feed_server = MockServer::start().await;
+    let feed_titles = ["Secret Alpha Feed", "Secret Beta Feed", "Secret Gamma Feed"];
+    let today = chrono::Utc::now().format("%Y-%m-%dT12:00:00Z").to_string();
+
+    for (idx, title) in feed_titles.iter().enumerate() {
+        let i = idx + 1;
+        let feed_json = json!({
+            "version": "https://jsonfeed.org/version/1.1",
+            "title": title,
+            "items": [{
+                "id": format!("prog-item-{i}"),
+                "title": format!("Progress Story {i}"),
+                "date_published": today,
+            }]
+        });
+        Mock::given(method("GET"))
+            .and(path(format!("/feed-{i}.json")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(feed_json))
+            .expect(1)
+            .mount(&feed_server)
+            .await;
+    }
+
+    let clock = Arc::new(AtomicI64::new(chrono::Utc::now().timestamp()));
+    let (service, _tel) = build_test_service(None, feed_server.uri(), false, 1024 * 1024, clock);
+
+    let mut feed_urls = Vec::new();
+    for (idx, title) in feed_titles.iter().enumerate() {
+        let i = idx + 1;
+        let url = format!("{}/feed-{i}.json", feed_server.uri());
+        feed_urls.push(url.clone());
+        service
+            .create_feed(
+                url,
+                Some((*title).to_string()),
+                vec!["progress".into()],
+                None,
+                false,
+            )
+            .await
+            .unwrap();
+    }
+
+    let server = SyndicrateServer::new(service);
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server_handle = tokio::spawn(async move {
+        let running = server.serve(server_io).await.unwrap();
+        let _ = running.waiting().await;
+    });
+
+    let recorder = RecordingProgressClient::default();
+    let client = recorder.clone().serve(client_io).await.unwrap();
+
+    let handle = client
+        .send_cancellable_request(
+            ClientRequest::CallToolRequest(Request::new(CallToolRequestParams::new("get_digest"))),
+            PeerRequestOptions::no_options(),
+        )
+        .await
+        .unwrap();
+    let expected_token = handle.progress_token.clone();
+
+    let response = handle.await_response().await.unwrap();
+    let tool_result = match response {
+        ServerResult::CallToolResult(res) => res,
+        other => panic!("expected CallToolResult, got {other:?}"),
+    };
+    let digest_json = extract_tool_json(&tool_result);
+    assert_eq!(digest_json["feeds_checked"], 3);
+    assert_eq!(digest_json["feeds_refreshed"], 3);
+    assert_eq!(digest_json["refresh_errors"], 0);
+    assert_eq!(digest_json["items"].as_array().unwrap().len(), 3);
+
+    let notifications = recorder.notifications.lock().await;
+    assert_eq!(
+        notifications.len(),
+        3,
+        "expected 3 progress notifications, got: {notifications:?}"
+    );
+    let progress_values: Vec<f64> = notifications.iter().map(|n| n.progress).collect();
+    assert_eq!(progress_values, vec![1.0, 2.0, 3.0]);
+    for n in notifications.iter() {
+        assert_eq!(n.total, Some(3.0));
+        assert_eq!(n.progress_token, expected_token);
+        let msg = n.message.as_deref().unwrap_or_default();
+        assert!(
+            !msg.contains(&feed_server.uri()),
+            "progress message leaked server URI: {msg}"
+        );
+        for url in &feed_urls {
+            assert!(
+                !msg.contains(url),
+                "progress message leaked feed URL {url}: {msg}"
+            );
+        }
+        for title in feed_titles {
+            assert!(
+                !msg.contains(title),
+                "progress message leaked feed title {title}: {msg}"
+            );
+        }
+    }
+
+    drop(notifications);
+    drop(client);
+    let _ = server_handle.await;
+}

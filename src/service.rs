@@ -551,6 +551,23 @@ impl SyndicrateService {
         offset: usize,
         refresh_stale: bool,
     ) -> Result<DigestResponse> {
+        self.get_digest_with_progress(tag, since, until, limit, offset, refresh_stale, None)
+            .await
+    }
+
+    /// Generate a digest of recent items across all feeds or a specific tag,
+    /// optionally emitting `(completed, total)` progress updates for stale feed refreshes.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_digest_with_progress(
+        &self,
+        tag: Option<&str>,
+        since: Option<i64>,
+        until: Option<i64>,
+        limit: usize,
+        offset: usize,
+        refresh_stale: bool,
+        progress_tx: Option<tokio::sync::mpsc::UnboundedSender<(usize, usize)>>,
+    ) -> Result<DigestResponse> {
         self.maybe_evict_expired().await?;
 
         let feeds = self.list_feeds(tag, None).await?;
@@ -578,6 +595,7 @@ impl SyndicrateService {
             }
 
             if !stale_feeds.is_empty() {
+                let total = stale_feeds.len();
                 let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_DIGEST_REFRESHES));
                 let mut join_set = JoinSet::new();
                 for feed in stale_feeds {
@@ -591,6 +609,7 @@ impl SyndicrateService {
                     });
                 }
 
+                let mut completed: usize = 0;
                 while let Some(joined) = join_set.join_next().await {
                     match joined {
                         Ok((_, Ok(_))) => feeds_refreshed += 1,
@@ -606,6 +625,10 @@ impl SyndicrateService {
                             refresh_errors += 1;
                             warn!(error = %join_err, "digest refresh task panicked");
                         }
+                    }
+                    completed += 1;
+                    if let Some(tx) = &progress_tx {
+                        let _ = tx.send((completed, total));
                     }
                 }
             }

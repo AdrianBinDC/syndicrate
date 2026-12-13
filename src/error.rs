@@ -29,6 +29,9 @@ pub enum SyndicrateError {
 
     #[error("response exceeded maximum size of {max_bytes} bytes")]
     ResponseTooLarge { max_bytes: usize },
+
+    #[error("request cancelled")]
+    Cancelled,
 }
 
 pub type Result<T> = std::result::Result<T, SyndicrateError>;
