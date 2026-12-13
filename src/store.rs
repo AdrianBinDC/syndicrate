@@ -947,17 +947,61 @@ pub fn normalize_tags(tags: &[String]) -> Vec<String> {
     set.into_iter().collect()
 }
 
-/// Convert arbitrary user search text into a safe FTS5 MATCH expression by quoting tokens.
+fn push_unquoted_tokens(segment: &str, tokens: &mut Vec<String>) {
+    for tok in segment.split_whitespace() {
+        let cleaned: String = tok
+            .chars()
+            .filter(|c| *c != '"' && *c != '\0' && !c.is_control())
+            .collect();
+        if !cleaned.is_empty() {
+            tokens.push(format!("\"{cleaned}\""));
+        }
+    }
+}
+
+/// Convert arbitrary user search text into a safe FTS5 MATCH expression.
+///
+/// Balanced `"..."` segments become FTS5 phrase queries (`"word1 word2"`), while
+/// unquoted text and unmatched quote tails are split on whitespace and each token is
+/// individually quoted so FTS5 operators (`OR`, `NOT`, `NEAR`, `*`, column prefixes)
+/// remain neutralized as literals.
 fn sanitize_fts5_query(query: &str) -> Result<String> {
-    let tokens: Vec<String> = query
-        .split_whitespace()
-        .map(|tok| {
-            let cleaned: String = tok.chars().filter(|c| *c != '"' && *c != '\0').collect();
-            cleaned
-        })
-        .filter(|tok| !tok.is_empty())
-        .map(|tok| format!("\"{tok}\""))
-        .collect();
+    let mut tokens = Vec::new();
+    let mut rest = query;
+
+    while let Some(open_idx) = rest.find('"') {
+        let before = &rest[..open_idx];
+        if !before.is_empty() {
+            push_unquoted_tokens(before, &mut tokens);
+        }
+
+        let after_open = &rest[open_idx + 1..];
+        if let Some(close_idx) = after_open.find('"') {
+            let inside = &after_open[..close_idx];
+            let phrase_words: Vec<String> = inside
+                .split_whitespace()
+                .map(|w| {
+                    w.chars()
+                        .filter(|c| *c != '\0' && !c.is_control())
+                        .collect::<String>()
+                })
+                .filter(|w| !w.is_empty())
+                .collect();
+            if !phrase_words.is_empty() {
+                tokens.push(format!("\"{}\"", phrase_words.join(" ")));
+            }
+            rest = &after_open[close_idx + 1..];
+        } else {
+            // Unmatched opening quote: fall back to literal token splitting for the tail.
+            push_unquoted_tokens(after_open, &mut tokens);
+            rest = "";
+            break;
+        }
+    }
+
+    if !rest.is_empty() {
+        push_unquoted_tokens(rest, &mut tokens);
+    }
 
     if tokens.is_empty() {
         return Err(SyndicrateError::InvalidInput(
@@ -1241,5 +1285,124 @@ mod tests {
             store.get_feed(1).unwrap().unwrap().podcastindex_id,
             Some(75075)
         );
+    }
+
+    #[test]
+    fn sanitize_fts5_query_handles_phrases_unmatched_quotes_and_operators() {
+        // Balanced phrase + mixed phrase and keyword
+        assert_eq!(
+            sanitize_fts5_query(r#""borrow checker""#).unwrap(),
+            r#""borrow checker""#
+        );
+        assert_eq!(
+            sanitize_fts5_query("\"  borrow   checker\t\"  ").unwrap(),
+            r#""borrow checker""#
+        );
+        assert_eq!(
+            sanitize_fts5_query(r#""async rust" tokio"#).unwrap(),
+            r#""async rust" "tokio""#
+        );
+
+        // Unmatched quotes fall back safely to per-token quoting
+        assert_eq!(
+            sanitize_fts5_query(r#""borrow checker"#).unwrap(),
+            r#""borrow" "checker""#
+        );
+        assert_eq!(
+            sanitize_fts5_query(r#"rust "async"#).unwrap(),
+            r#""rust" "async""#
+        );
+
+        // Control chars and NUL stripped inside and outside quotes
+        assert_eq!(
+            sanitize_fts5_query("\"bor\0row \x07checker\"").unwrap(),
+            r#""borrow checker""#
+        );
+        assert_eq!(
+            sanitize_fts5_query("ru\0st \x1btokio").unwrap(),
+            r#""rust" "tokio""#
+        );
+
+        // Operators neutralized inside and outside quotes
+        assert_eq!(
+            sanitize_fts5_query(r#""rust OR python""#).unwrap(),
+            r#""rust OR python""#
+        );
+        assert_eq!(
+            sanitize_fts5_query("title:foo NOT bar* NEAR/2 baz (qux)").unwrap(),
+            r#""title:foo" "NOT" "bar*" "NEAR/2" "baz" "(qux)""#
+        );
+
+        // Empty or quotes/whitespace-only rejected
+        for empty in ["", "   ", r#""""#, r#""   ""#, r#""""""#, r#"""#] {
+            let err = sanitize_fts5_query(empty).unwrap_err();
+            assert!(
+                matches!(err, SyndicrateError::InvalidInput(_)),
+                "expected InvalidInput for {empty:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn fts5_search_items_supports_quoted_phrases() {
+        let store = Store::open_in_memory().unwrap();
+        let feed = store
+            .create_feed(
+                sample_feed("https://rust.example/rss", "Rust Weekly", &["rust"]),
+                100,
+            )
+            .unwrap();
+
+        let items = [
+            NewItem {
+                guid: "phrase-match".into(),
+                title: "Understanding the borrow checker rules".into(),
+                summary: Some("Async rust with tokio in practice".into()),
+                published_at: Some(2_000),
+                ..Default::default()
+            },
+            NewItem {
+                guid: "wrong-order".into(),
+                title: "A checker for borrow lifetimes".into(),
+                summary: Some("Rust async patterns without tokio".into()),
+                published_at: Some(1_500),
+                ..Default::default()
+            },
+            NewItem {
+                guid: "literal-or".into(),
+                title: "Comparing rust OR python for CLI tools".into(),
+                summary: Some("Plain comparison".into()),
+                published_at: Some(1_000),
+                ..Default::default()
+            },
+        ];
+        store.upsert_items(feed.id, &items, 2_000).unwrap();
+
+        // Exact phrase matches only contiguous "borrow checker"
+        let phrase_hits = store
+            .search_items(r#""borrow checker""#, None, None, None, None, 10, 0)
+            .unwrap();
+        assert_eq!(phrase_hits.len(), 1);
+        assert_eq!(phrase_hits[0].item.guid, "phrase-match");
+
+        // Mixed phrase + keyword requires both exact phrase and keyword
+        let mixed_hits = store
+            .search_items(r#""async rust" tokio"#, None, None, None, None, 10, 0)
+            .unwrap();
+        assert_eq!(mixed_hits.len(), 1);
+        assert_eq!(mixed_hits[0].item.guid, "phrase-match");
+
+        // Unmatched quote falls back to keyword AND matching
+        let unmatched_hits = store
+            .search_items(r#""borrow checker"#, None, None, None, None, 10, 0)
+            .unwrap();
+        assert_eq!(unmatched_hits.len(), 2);
+
+        // Operator inside quotes stays literal
+        let operator_hits = store
+            .search_items(r#""rust OR python""#, None, None, None, None, 10, 0)
+            .unwrap();
+        assert_eq!(operator_hits.len(), 1);
+        assert_eq!(operator_hits[0].item.guid, "literal-or");
     }
 }
