@@ -1898,3 +1898,94 @@ async fn http_bearer_auth_protects_mcp_while_health_remains_open() {
         String::from_utf8_lossy(&body)
     );
 }
+
+#[tokio::test]
+async fn mcp_cache_hints_and_deterministic_tool_ordering() {
+    let clock = Arc::new(AtomicI64::new(1_796_700_000));
+    let (service, _tel) = build_test_service(
+        None,
+        "http://127.0.0.1:1".to_string(),
+        false,
+        1024 * 1024,
+        clock,
+    );
+
+    use rmcp::model::{
+        CacheScope, ClientCapabilities, Implementation, ProtocolVersion, ReadResourceRequestParams,
+        RequestMetaObject,
+    };
+    use rmcp::service::{serve_client_with_lifecycle, ClientLifecycleMode};
+    use rmcp::ServiceExt as RmcpServiceExt;
+
+    let server = SyndicrateServer::new(service);
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server_handle = tokio::spawn(async move {
+        let running = server.serve(server_io).await.unwrap();
+        let _ = running.waiting().await;
+    });
+
+    let client = serve_client_with_lifecycle(
+        (),
+        client_io,
+        ClientLifecycleMode::Discover {
+            preferred_versions: vec![ProtocolVersion::V_2026_07_28],
+        },
+    )
+    .await
+    .unwrap();
+
+    // 1. discover returns ttl_ms == 3_600_000 and cache_scope == Public.
+    let discover_meta = RequestMetaObject::with_client_context(
+        ProtocolVersion::V_2026_07_28,
+        Implementation::new("test-client", "0.1.0"),
+        ClientCapabilities::default(),
+    );
+    let discover_res = client.discover(discover_meta).await.unwrap();
+    assert_eq!(discover_res.ttl_ms, 3_600_000);
+    assert_eq!(discover_res.cache_scope, CacheScope::Public);
+
+    // 2. tools/list returns tools sorted alphabetically with ttl_ms == Some(300_000) and Public.
+    let tools_res = client.list_tools(None).await.unwrap();
+    assert_eq!(tools_res.ttl_ms, Some(300_000));
+    assert_eq!(tools_res.cache_scope, Some(CacheScope::Public));
+    let tool_names: Vec<&str> = tools_res.tools.iter().map(|t| t.name.as_ref()).collect();
+    let mut sorted_names = tool_names.clone();
+    sorted_names.sort_unstable();
+    assert_eq!(tool_names, sorted_names, "tools/list must be sorted");
+    assert_eq!(tool_names.len(), 13);
+
+    // 3. resources/list returns ttl_ms == Some(60_000) and Private.
+    let resources_res = client.list_resources(None).await.unwrap();
+    assert_eq!(resources_res.ttl_ms, Some(60_000));
+    assert_eq!(resources_res.cache_scope, Some(CacheScope::Private));
+
+    // 4. resources/templates/list returns ttl_ms == Some(300_000) and Public.
+    let templates_res = client.list_resource_templates(None).await.unwrap();
+    assert_eq!(templates_res.ttl_ms, Some(300_000));
+    assert_eq!(templates_res.cache_scope, Some(CacheScope::Public));
+
+    // 5. resources/read returns ttl_ms == Some(300_000) / Public for skill:// and Some(0) / Private for rss://feeds.
+    let skill_uri = resources_res
+        .resources
+        .iter()
+        .find(|r| r.uri.starts_with("skill://"))
+        .expect("expected at least one skill:// resource")
+        .uri
+        .clone();
+    let skill_read = client
+        .read_resource(ReadResourceRequestParams::new(skill_uri))
+        .await
+        .unwrap();
+    assert_eq!(skill_read.ttl_ms, Some(300_000));
+    assert_eq!(skill_read.cache_scope, Some(CacheScope::Public));
+
+    let feeds_read = client
+        .read_resource(ReadResourceRequestParams::new("rss://feeds"))
+        .await
+        .unwrap();
+    assert_eq!(feeds_read.ttl_ms, Some(0));
+    assert_eq!(feeds_read.cache_scope, Some(CacheScope::Private));
+
+    let _ = client.cancel().await;
+    let _ = server_handle.await;
+}
