@@ -1,16 +1,33 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use axum::{http::StatusCode, response::IntoResponse, routing::get, Router};
+use axum::{
+    extract::{Request, State},
+    http::{
+        header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE},
+        StatusCode,
+    },
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::get,
+    Router,
+};
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
 use tracing::{error, info};
 
+use crate::security::constant_time_eq;
 use crate::server::SyndicrateServer;
 
-/// Build Streamable HTTP router exposing `GET /health` and MCP at `/mcp`.
+/// Build Streamable HTTP router exposing `GET /health` and MCP at `/mcp` without auth.
 pub fn build_router(server: SyndicrateServer) -> Router {
+    build_router_with_auth(server, None)
+}
+
+/// Build Streamable HTTP router exposing `GET /health` (always unauthenticated) and MCP at `/mcp`
+/// (protected by bearer authentication when `auth_token` is `Some`).
+pub fn build_router_with_auth(server: SyndicrateServer, auth_token: Option<String>) -> Router {
     let server = Arc::new(server);
     let factory = move || Ok(server.as_ref().clone());
     let mcp_service = StreamableHttpService::new(
@@ -18,9 +35,18 @@ pub fn build_router(server: SyndicrateServer) -> Router {
         Arc::new(LocalSessionManager::default()),
         StreamableHttpServerConfig::default(),
     );
+    let mcp_router = Router::new().nest_service("/mcp", mcp_service);
+    let mcp_router = if let Some(token) = auth_token {
+        mcp_router.route_layer(middleware::from_fn_with_state(
+            Arc::new(token),
+            bearer_auth_middleware,
+        ))
+    } else {
+        mcp_router
+    };
     Router::new()
         .route("/health", get(health))
-        .nest_service("/mcp", mcp_service)
+        .merge(mcp_router)
 }
 
 /// Serve the Streamable HTTP transport on a pre-bound listener until `shutdown` resolves.
@@ -32,7 +58,20 @@ pub async fn serve_http_with_shutdown<F>(
 where
     F: Future<Output = ()> + Send + 'static,
 {
-    let app = build_router(server);
+    serve_http_with_shutdown_and_auth(listener, server, shutdown, None).await
+}
+
+/// Serve the Streamable HTTP transport with optional bearer token auth until `shutdown` resolves.
+pub async fn serve_http_with_shutdown_and_auth<F>(
+    listener: tokio::net::TcpListener,
+    server: SyndicrateServer,
+    shutdown: F,
+    auth_token: Option<String>,
+) -> std::result::Result<(), Box<dyn std::error::Error>>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let app = build_router_with_auth(server, auth_token);
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown)
         .await?;
@@ -43,14 +82,19 @@ where
 pub async fn run_http(
     bind: &str,
     server: SyndicrateServer,
+    auth_token: Option<String>,
 ) -> std::result::Result<(), Box<dyn std::error::Error>> {
     let addr: std::net::SocketAddr = bind
         .parse()
         .map_err(|e| format!("invalid bind address '{bind}': {e}"))?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
     let listen_addr = listener.local_addr().unwrap_or(addr);
-    info!(addr = %listen_addr, "syndicrate Streamable HTTP transport listening");
-    serve_http_with_shutdown(listener, server, shutdown_signal()).await
+    info!(
+        addr = %listen_addr,
+        auth_enabled = auth_token.is_some(),
+        "syndicrate Streamable HTTP transport listening"
+    );
+    serve_http_with_shutdown_and_auth(listener, server, shutdown_signal(), auth_token).await
 }
 
 async fn shutdown_signal() {
@@ -84,6 +128,46 @@ async fn shutdown_signal() {
         () = terminate => {
             info!("received SIGTERM, shutting down Streamable HTTP server gracefully");
         }
+    }
+}
+
+async fn bearer_auth_middleware(
+    State(expected_token): State<Arc<String>>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let authorized = request
+        .headers()
+        .get(AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|raw| {
+            let trimmed = raw.trim();
+            let mut parts = trimmed.splitn(2, |c: char| c.is_ascii_whitespace());
+            let scheme = parts.next()?;
+            let token = parts.next()?.trim();
+            if scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() {
+                Some(constant_time_eq(
+                    token.as_bytes(),
+                    expected_token.as_bytes(),
+                ))
+            } else {
+                None
+            }
+        })
+        .unwrap_or(false);
+
+    if authorized {
+        next.run(request).await
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            [
+                (WWW_AUTHENTICATE, "Bearer"),
+                (CONTENT_TYPE, "application/json"),
+            ],
+            r#"{"error":"unauthorized"}"#,
+        )
+            .into_response()
     }
 }
 

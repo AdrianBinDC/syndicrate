@@ -16,7 +16,7 @@ use syndicrate::clients::podcastindex::{compute_auth_hash, PodcastIndexClient};
 use syndicrate::clients::{FallbackPodcastDirectory, PodcastDirectory};
 use syndicrate::config::Config;
 use syndicrate::error::SyndicrateError;
-use syndicrate::http::{build_router, serve_http_with_shutdown};
+use syndicrate::http::{build_router, build_router_with_auth, serve_http_with_shutdown};
 use syndicrate::server::SyndicrateServer;
 use syndicrate::service::{Clock, SyndicrateService};
 use syndicrate::store::{Store, UpdateFeedPatch};
@@ -1779,4 +1779,114 @@ async fn mcp_tools_expose_object_output_schemas_and_structured_content() {
 
     let _ = client.cancel().await;
     let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn http_bearer_auth_protects_mcp_while_health_remains_open() {
+    let feed_server = MockServer::start().await;
+    let apple_server = MockServer::start().await;
+    let clock = Arc::new(AtomicI64::new(1_796_700_000));
+    let (service, _temp) = build_test_service(None, apple_server.uri(), false, 1024 * 1024, clock);
+    let _ = feed_server;
+
+    let server = SyndicrateServer::new(service);
+    let app = build_router_with_auth(server, Some("super-secret-bearer-token".to_string()));
+
+    // 1. /health remains unauthenticated.
+    let health_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/health")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(health_resp.status(), http::StatusCode::OK);
+
+    let init_payload = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "test-client", "version": "0.1.0" }
+        }
+    })
+    .to_string();
+
+    // 2. /mcp without Authorization returns 401.
+    let unauth_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(http::Method::POST)
+                .uri("/mcp")
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .header(http::header::ACCEPT, "application/json, text/event-stream")
+                .body(axum::body::Body::from(init_payload.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_resp.status(), http::StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        unauth_resp
+            .headers()
+            .get(http::header::WWW_AUTHENTICATE)
+            .and_then(|v| v.to_str().ok()),
+        Some("Bearer")
+    );
+    let unauth_body = axum::body::to_bytes(unauth_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(&unauth_body[..], br#"{"error":"unauthorized"}"#);
+
+    // 3. /mcp with wrong token returns 401.
+    let wrong_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(http::Method::POST)
+                .uri("/mcp")
+                .header(http::header::AUTHORIZATION, "Bearer wrong-token")
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .header(http::header::ACCEPT, "application/json, text/event-stream")
+                .body(axum::body::Body::from(init_payload.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_resp.status(), http::StatusCode::UNAUTHORIZED);
+
+    // 4. /mcp with valid Bearer token (case-insensitive scheme) succeeds.
+    let ok_resp = app
+        .oneshot(
+            Request::builder()
+                .method(http::Method::POST)
+                .uri("/mcp")
+                .header(http::header::HOST, "127.0.0.1:8088")
+                .header(
+                    http::header::AUTHORIZATION,
+                    "bearer super-secret-bearer-token",
+                )
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .header(http::header::ACCEPT, "application/json, text/event-stream")
+                .body(axum::body::Body::from(init_payload))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = ok_resp.status();
+    let body = axum::body::to_bytes(ok_resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(
+        status,
+        http::StatusCode::OK,
+        "expected 200 OK for valid bearer token, got {status}: {}",
+        String::from_utf8_lossy(&body)
+    );
 }
