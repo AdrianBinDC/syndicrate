@@ -499,6 +499,22 @@ impl SyndicrateService {
         until: Option<i64>,
         force_refresh: bool,
     ) -> Result<ReadFeedResponse> {
+        self.read_feed_with_options(feed_id, limit, offset, since, until, force_refresh, false)
+            .await
+    }
+
+    /// Read paginated items for a feed with optional `direct` origin RSS bypass.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_feed_with_options(
+        &self,
+        feed_id: i64,
+        limit: usize,
+        offset: usize,
+        since: Option<i64>,
+        until: Option<i64>,
+        force_refresh: bool,
+        direct: bool,
+    ) -> Result<ReadFeedResponse> {
         self.maybe_evict_expired().await?;
 
         let feed = self.get_feed(feed_id).await?;
@@ -510,13 +526,14 @@ impl SyndicrateService {
             .last_fetched_at
             .is_some_and(|ts| now.saturating_sub(ts) < ttl);
 
-        let (from_cache, not_modified, stale_fallback) = if !force_refresh && is_fresh {
+        let should_refresh = force_refresh || direct;
+        let (from_cache, not_modified, stale_fallback) = if !should_refresh && is_fresh {
             self.telemetry.record_cache_hit();
             debug!(feed_id, "read_feed served from fresh cache");
             (true, false, false)
         } else {
             self.telemetry.record_cache_miss();
-            match self.refresh_feed_internal(&feed).await {
+            match self.refresh_feed_with_options(&feed, direct).await {
                 Ok(RefreshOutcome::NotModified) => (true, true, false),
                 Ok(RefreshOutcome::Updated) => (false, false, false),
                 Err(err) => {
@@ -1121,10 +1138,20 @@ impl SyndicrateService {
     }
 
     async fn refresh_feed_internal(&self, feed: &FeedRecord) -> Result<RefreshOutcome> {
+        self.refresh_feed_with_options(feed, false).await
+    }
+
+    async fn refresh_feed_with_options(
+        &self,
+        feed: &FeedRecord,
+        bypass_podcastindex: bool,
+    ) -> Result<RefreshOutcome> {
         self.telemetry.record_network_fetch();
 
-        if let Some(outcome) = self.try_refresh_via_podcastindex(feed).await {
-            return Ok(outcome);
+        if !bypass_podcastindex {
+            if let Some(outcome) = self.try_refresh_via_podcastindex(feed).await {
+                return Ok(outcome);
+            }
         }
 
         self.telemetry.record_provider_call("direct");

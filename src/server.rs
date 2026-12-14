@@ -132,6 +132,9 @@ pub struct ReadFeedArgs {
     /// Bypass freshness TTL and force a network check (default: false).
     #[serde(default)]
     pub force_refresh: bool,
+    /// Bypass freshness cache and PodcastIndex to fetch the feed URL directly with conditional ETag/Last-Modified (default: false). Use when checking for a newly published episode before PodcastIndex has crawled it.
+    #[serde(default)]
+    pub direct: bool,
     /// Include item `summary` text on returned items (default: true). Set to false for compact headline/link/timestamp listings.
     #[serde(default = "default_true")]
     pub include_summary: bool,
@@ -692,7 +695,7 @@ impl SyndicrateServer {
     #[tool(
         name = "read_feed",
         title = "Read Feed Items",
-        description = "Read paginated items/episodes from a subscribed feed. Returns `total` and `has_more` for pagination via `offset`. Prefers local SQLite cache within freshness TTL, uses conditional ETag/Last-Modified (304) when refreshing, includes RFC3339 published_at_iso timestamps, and omits full content_text by default; set include_content=true to include it or include_summary=false for headline-only output.",
+        description = "Read paginated items/episodes from a subscribed feed. Returns `total` and `has_more` for pagination via `offset`. Prefers local SQLite cache within freshness TTL, uses conditional ETag/Last-Modified (304) when refreshing, includes RFC3339 published_at_iso timestamps, and omits full content_text by default; set direct=true to bypass cache and PodcastIndex and fetch the origin feed URL directly, include_content=true for full text, or include_summary=false for headline-only output.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -711,13 +714,14 @@ impl SyndicrateServer {
             validate_time_range(since, until)?;
             let mut resp = self
                 .service
-                .read_feed(
+                .read_feed_with_options(
                     args.feed_id,
                     args.limit,
                     args.offset,
                     since,
                     until,
                     args.force_refresh,
+                    args.direct,
                 )
                 .await?;
             if !args.include_content || !args.include_summary {
