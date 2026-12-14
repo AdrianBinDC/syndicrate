@@ -705,3 +705,99 @@ async fn unindexed_podcast_feed_skips_podcastindex_on_subsequent_refreshes() {
     assert_eq!(refreshed.items.len(), 1);
     assert_eq!(refreshed.items[0].guid, "rss-ep-1");
 }
+
+#[tokio::test]
+async fn direct_read_feed_bypasses_podcastindex_for_origin_rss() {
+    let pi_server = MockServer::start().await;
+    let origin_server = MockServer::start().await;
+    let apple_server = MockServer::start().await;
+
+    let feed_url = format!("{}/podcast.rss", origin_server.uri());
+
+    Mock::given(method("GET"))
+        .and(path("/podcasts/byfeedurl"))
+        .and(query_param("url", feed_url.as_str()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "true",
+            "feed": {
+                "id": 99100,
+                "title": "Example Podcast",
+                "url": feed_url,
+                "link": "https://example.com",
+                "description": "Example show"
+            }
+        })))
+        .expect(1)
+        .mount(&pi_server)
+        .await;
+
+    // PodcastIndex only knows about Episode 1 (crawl lag).
+    Mock::given(method("GET"))
+        .and(path("/episodes/byfeedid"))
+        .and(query_param("id", "99100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "status": "true",
+            "items": [
+                {
+                    "id": 1,
+                    "guid": "ep-1",
+                    "title": "Episode 1",
+                    "datePublished": 1_796_600_000i64,
+                    "enclosureUrl": "https://cdn.example.com/ep1.mp3",
+                    "enclosureType": "audio/mpeg",
+                    "duration": 600
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&pi_server)
+        .await;
+
+    // Origin RSS already has Episode 2.
+    let origin_rss = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0" xmlns:itunes="http://www.itunes.com/dtds/podcast-1.0.dtd">
+  <channel>
+    <title>Example Podcast</title>
+    <link>https://example.com</link>
+    <description>Example show</description>
+    <item>
+      <guid>ep-2</guid>
+      <title>Episode 2</title>
+      <pubDate>Sun, 13 Dec 2026 22:00:00 GMT</pubDate>
+      <enclosure url="https://cdn.example.com/ep2.mp3" length="12345" type="audio/mpeg" />
+    </item>
+    <item>
+      <guid>ep-1</guid>
+      <title>Episode 1</title>
+      <pubDate>Sat, 12 Dec 2026 22:00:00 GMT</pubDate>
+      <enclosure url="https://cdn.example.com/ep1.mp3" length="12345" type="audio/mpeg" />
+    </item>
+  </channel>
+</rss>"#;
+
+    Mock::given(method("GET"))
+        .and(path("/podcast.rss"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(origin_rss))
+        .expect(1)
+        .mount(&origin_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(1_796_700_000));
+    let (service, _tel) = build_service(Some(pi_server.uri()), apple_server.uri(), clock);
+
+    let feed = service
+        .create_feed(feed_url, None, vec!["podcasts".into()], None, true)
+        .await
+        .unwrap();
+    assert_eq!(feed.podcastindex_id, Some(99100));
+
+    // direct=true bypasses TTL cache AND PodcastIndex (episodes/byfeedid stays expect(1)),
+    // hitting origin_server (expect(1)) and returning Episode 2 immediately.
+    let refreshed = service
+        .read_feed_with_options(feed.id, 10, 0, None, None, false, true)
+        .await
+        .unwrap();
+    assert!(!refreshed.from_cache);
+    assert_eq!(refreshed.items[0].guid, "ep-2");
+    assert_eq!(refreshed.items[0].title, "Episode 2");
+}
