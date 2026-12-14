@@ -8,6 +8,13 @@ use serde::{Deserialize, Serialize};
 use crate::clients::{PodcastPerson, PodcastTranscript};
 use crate::error::{Result, SyndicrateError};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchSort {
+    #[default]
+    Relevance,
+    Newest,
+}
+
 const CACHE_TOUCH_INTERVAL_SECS: i64 = 6 * 3_600;
 const MAX_PAGE_LIMIT: usize = 200;
 
@@ -725,7 +732,22 @@ impl Store {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<DigestItem>> {
+        self.list_digest_filtered(tag, None, since, until, limit, offset)
+    }
+
+    pub fn list_digest_filtered(
+        &self,
+        tag: Option<&str>,
+        feed_type: Option<&str>,
+        since: Option<i64>,
+        until: Option<i64>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<DigestItem>> {
         let normalized_tag = tag.map(normalize_tag).filter(|t| !t.is_empty());
+        let normalized_type = feed_type
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty());
         let limit = limit.min(MAX_PAGE_LIMIT) as i64;
         let offset = offset as i64;
         let since_bound = since.unwrap_or(i64::MIN);
@@ -741,15 +763,16 @@ impl Store {
                  JOIN feeds f ON f.id = i.feed_id
                  JOIN feed_tags ft ON ft.feed_id = f.id
                  WHERE ft.tag = ?1
-                   AND COALESCE(i.published_at, i.cached_at) >= ?2
-                   AND COALESCE(i.published_at, i.cached_at) <= ?3
+                   AND (?2 IS NULL OR f.feed_type = ?2)
+                   AND COALESCE(i.published_at, i.cached_at) >= ?3
+                   AND COALESCE(i.published_at, i.cached_at) <= ?4
                  ORDER BY COALESCE(i.published_at, i.cached_at) DESC, i.id DESC
-                 LIMIT ?4 OFFSET ?5",
+                 LIMIT ?5 OFFSET ?6",
             )?;
-            let rows = stmt
-                .query_map(params![t, since_bound, until_bound, limit, offset], |r| {
-                    Ok((row_to_item(r)?, r.get::<_, String>(18)?))
-                })?;
+            let rows = stmt.query_map(
+                params![t, normalized_type, since_bound, until_bound, limit, offset],
+                |r| Ok((row_to_item(r)?, r.get::<_, String>(18)?)),
+            )?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         } else {
             let mut stmt = self.conn.prepare(
@@ -759,14 +782,16 @@ impl Store {
                         i.season, i.episode_number, i.cached_at, f.title
                  FROM items i
                  JOIN feeds f ON f.id = i.feed_id
-                 WHERE COALESCE(i.published_at, i.cached_at) >= ?1
-                   AND COALESCE(i.published_at, i.cached_at) <= ?2
+                 WHERE (?1 IS NULL OR f.feed_type = ?1)
+                   AND COALESCE(i.published_at, i.cached_at) >= ?2
+                   AND COALESCE(i.published_at, i.cached_at) <= ?3
                  ORDER BY COALESCE(i.published_at, i.cached_at) DESC, i.id DESC
-                 LIMIT ?3 OFFSET ?4",
+                 LIMIT ?4 OFFSET ?5",
             )?;
-            let rows = stmt.query_map(params![since_bound, until_bound, limit, offset], |r| {
-                Ok((row_to_item(r)?, r.get::<_, String>(18)?))
-            })?;
+            let rows = stmt.query_map(
+                params![normalized_type, since_bound, until_bound, limit, offset],
+                |r| Ok((row_to_item(r)?, r.get::<_, String>(18)?)),
+            )?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
 
@@ -779,7 +804,20 @@ impl Store {
         since: Option<i64>,
         until: Option<i64>,
     ) -> Result<usize> {
+        self.count_digest_filtered(tag, None, since, until)
+    }
+
+    pub fn count_digest_filtered(
+        &self,
+        tag: Option<&str>,
+        feed_type: Option<&str>,
+        since: Option<i64>,
+        until: Option<i64>,
+    ) -> Result<usize> {
         let normalized_tag = tag.map(normalize_tag).filter(|t| !t.is_empty());
+        let normalized_type = feed_type
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty());
         let since_bound = since.unwrap_or(i64::MIN);
         let until_bound = until.unwrap_or(i64::MAX);
 
@@ -787,20 +825,24 @@ impl Store {
             self.conn.query_row(
                 "SELECT COUNT(*)
                  FROM items i
+                 JOIN feeds f ON f.id = i.feed_id
                  JOIN feed_tags ft ON ft.feed_id = i.feed_id
                  WHERE ft.tag = ?1
-                   AND COALESCE(i.published_at, i.cached_at) >= ?2
-                   AND COALESCE(i.published_at, i.cached_at) <= ?3",
-                params![t, since_bound, until_bound],
+                   AND (?2 IS NULL OR f.feed_type = ?2)
+                   AND COALESCE(i.published_at, i.cached_at) >= ?3
+                   AND COALESCE(i.published_at, i.cached_at) <= ?4",
+                params![t, normalized_type, since_bound, until_bound],
                 |r| r.get(0),
             )?
         } else {
             self.conn.query_row(
                 "SELECT COUNT(*)
                  FROM items i
-                 WHERE COALESCE(i.published_at, i.cached_at) >= ?1
-                   AND COALESCE(i.published_at, i.cached_at) <= ?2",
-                params![since_bound, until_bound],
+                 JOIN feeds f ON f.id = i.feed_id
+                 WHERE (?1 IS NULL OR f.feed_type = ?1)
+                   AND COALESCE(i.published_at, i.cached_at) >= ?2
+                   AND COALESCE(i.published_at, i.cached_at) <= ?3",
+                params![normalized_type, since_bound, until_bound],
                 |r| r.get(0),
             )?
         };
@@ -815,12 +857,24 @@ impl Store {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<DigestItem>, usize)> {
-        let items = self.list_digest(tag, since, until, limit, offset)?;
+        self.list_digest_filtered_with_total(tag, None, since, until, limit, offset)
+    }
+
+    pub fn list_digest_filtered_with_total(
+        &self,
+        tag: Option<&str>,
+        feed_type: Option<&str>,
+        since: Option<i64>,
+        until: Option<i64>,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<DigestItem>, usize)> {
+        let items = self.list_digest_filtered(tag, feed_type, since, until, limit, offset)?;
         let capped_limit = limit.min(MAX_PAGE_LIMIT);
         let total = if items.len() < capped_limit && (offset == 0 || !items.is_empty()) {
             offset.saturating_add(items.len())
         } else {
-            self.count_digest(tag, since, until)?
+            self.count_digest_filtered(tag, feed_type, since, until)?
         };
         Ok((items, total))
     }
@@ -836,13 +890,46 @@ impl Store {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<DigestItem>> {
+        self.search_items_filtered(
+            query,
+            feed_id,
+            tag,
+            None,
+            since,
+            until,
+            SearchSort::Relevance,
+            limit,
+            offset,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_items_filtered(
+        &self,
+        query: &str,
+        feed_id: Option<i64>,
+        tag: Option<&str>,
+        feed_type: Option<&str>,
+        since: Option<i64>,
+        until: Option<i64>,
+        sort: SearchSort,
+        limit: usize,
+        offset: usize,
+    ) -> Result<Vec<DigestItem>> {
         let fts_query = sanitize_fts5_query(query)?;
         let normalized_tag = tag.map(normalize_tag).filter(|t| !t.is_empty());
+        let normalized_type = feed_type
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty());
         let limit = limit.min(MAX_PAGE_LIMIT) as i64;
         let offset = offset as i64;
+        let order_clause = match sort {
+            SearchSort::Relevance => "bm25(items_fts), COALESCE(i.published_at, i.cached_at) DESC",
+            SearchSort::Newest => "COALESCE(i.published_at, i.cached_at) DESC, bm25(items_fts)",
+        };
 
         let raw: Vec<(ItemRecord, String)> = if let Some(t) = normalized_tag {
-            let mut stmt = self.conn.prepare(
+            let sql = format!(
                 "SELECT i.id, i.feed_id, i.guid, i.title, i.link, i.author, i.summary,
                         i.content_text, i.published_at, i.audio_url, i.audio_mime,
                         i.duration_secs, i.chapters_url, i.transcripts_json, i.persons_json,
@@ -853,19 +940,30 @@ impl Store {
                  JOIN feed_tags ft ON ft.feed_id = f.id
                  WHERE items_fts MATCH ?1
                    AND ft.tag = ?2
-                   AND (?3 IS NULL OR i.feed_id = ?3)
-                   AND (?4 IS NULL OR COALESCE(i.published_at, i.cached_at) >= ?4)
-                   AND (?5 IS NULL OR COALESCE(i.published_at, i.cached_at) <= ?5)
-                 ORDER BY bm25(items_fts), COALESCE(i.published_at, i.cached_at) DESC
-                 LIMIT ?6 OFFSET ?7",
-            )?;
+                   AND (?3 IS NULL OR f.feed_type = ?3)
+                   AND (?4 IS NULL OR i.feed_id = ?4)
+                   AND (?5 IS NULL OR COALESCE(i.published_at, i.cached_at) >= ?5)
+                   AND (?6 IS NULL OR COALESCE(i.published_at, i.cached_at) <= ?6)
+                 ORDER BY {order_clause}
+                 LIMIT ?7 OFFSET ?8"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(
-                params![fts_query, t, feed_id, since, until, limit, offset],
+                params![
+                    fts_query,
+                    t,
+                    normalized_type,
+                    feed_id,
+                    since,
+                    until,
+                    limit,
+                    offset
+                ],
                 |r| Ok((row_to_item(r)?, r.get::<_, String>(18)?)),
             )?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         } else {
-            let mut stmt = self.conn.prepare(
+            let sql = format!(
                 "SELECT i.id, i.feed_id, i.guid, i.title, i.link, i.author, i.summary,
                         i.content_text, i.published_at, i.audio_url, i.audio_mime,
                         i.duration_secs, i.chapters_url, i.transcripts_json, i.persons_json,
@@ -874,14 +972,24 @@ impl Store {
                  JOIN items i ON i.id = fts.rowid
                  JOIN feeds f ON f.id = i.feed_id
                  WHERE items_fts MATCH ?1
-                   AND (?2 IS NULL OR i.feed_id = ?2)
-                   AND (?3 IS NULL OR COALESCE(i.published_at, i.cached_at) >= ?3)
-                   AND (?4 IS NULL OR COALESCE(i.published_at, i.cached_at) <= ?4)
-                 ORDER BY bm25(items_fts), COALESCE(i.published_at, i.cached_at) DESC
-                 LIMIT ?5 OFFSET ?6",
-            )?;
+                   AND (?2 IS NULL OR f.feed_type = ?2)
+                   AND (?3 IS NULL OR i.feed_id = ?3)
+                   AND (?4 IS NULL OR COALESCE(i.published_at, i.cached_at) >= ?4)
+                   AND (?5 IS NULL OR COALESCE(i.published_at, i.cached_at) <= ?5)
+                 ORDER BY {order_clause}
+                 LIMIT ?6 OFFSET ?7"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
             let rows = stmt.query_map(
-                params![fts_query, feed_id, since, until, limit, offset],
+                params![
+                    fts_query,
+                    normalized_type,
+                    feed_id,
+                    since,
+                    until,
+                    limit,
+                    offset
+                ],
                 |r| Ok((row_to_item(r)?, r.get::<_, String>(18)?)),
             )?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
@@ -899,21 +1007,39 @@ impl Store {
         since: Option<i64>,
         until: Option<i64>,
     ) -> Result<usize> {
+        self.count_search_items_filtered(query, feed_id, tag, None, since, until)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn count_search_items_filtered(
+        &self,
+        query: &str,
+        feed_id: Option<i64>,
+        tag: Option<&str>,
+        feed_type: Option<&str>,
+        since: Option<i64>,
+        until: Option<i64>,
+    ) -> Result<usize> {
         let fts_query = sanitize_fts5_query(query)?;
         let normalized_tag = tag.map(normalize_tag).filter(|t| !t.is_empty());
+        let normalized_type = feed_type
+            .map(|t| t.trim().to_ascii_lowercase())
+            .filter(|t| !t.is_empty());
 
         let count: i64 = if let Some(t) = normalized_tag {
             self.conn.query_row(
                 "SELECT COUNT(*)
                  FROM items_fts fts
                  JOIN items i ON i.id = fts.rowid
+                 JOIN feeds f ON f.id = i.feed_id
                  JOIN feed_tags ft ON ft.feed_id = i.feed_id
                  WHERE items_fts MATCH ?1
                    AND ft.tag = ?2
-                   AND (?3 IS NULL OR i.feed_id = ?3)
-                   AND (?4 IS NULL OR COALESCE(i.published_at, i.cached_at) >= ?4)
-                   AND (?5 IS NULL OR COALESCE(i.published_at, i.cached_at) <= ?5)",
-                params![fts_query, t, feed_id, since, until],
+                   AND (?3 IS NULL OR f.feed_type = ?3)
+                   AND (?4 IS NULL OR i.feed_id = ?4)
+                   AND (?5 IS NULL OR COALESCE(i.published_at, i.cached_at) >= ?5)
+                   AND (?6 IS NULL OR COALESCE(i.published_at, i.cached_at) <= ?6)",
+                params![fts_query, t, normalized_type, feed_id, since, until],
                 |r| r.get(0),
             )?
         } else {
@@ -921,11 +1047,13 @@ impl Store {
                 "SELECT COUNT(*)
                  FROM items_fts fts
                  JOIN items i ON i.id = fts.rowid
+                 JOIN feeds f ON f.id = i.feed_id
                  WHERE items_fts MATCH ?1
-                   AND (?2 IS NULL OR i.feed_id = ?2)
-                   AND (?3 IS NULL OR COALESCE(i.published_at, i.cached_at) >= ?3)
-                   AND (?4 IS NULL OR COALESCE(i.published_at, i.cached_at) <= ?4)",
-                params![fts_query, feed_id, since, until],
+                   AND (?2 IS NULL OR f.feed_type = ?2)
+                   AND (?3 IS NULL OR i.feed_id = ?3)
+                   AND (?4 IS NULL OR COALESCE(i.published_at, i.cached_at) >= ?4)
+                   AND (?5 IS NULL OR COALESCE(i.published_at, i.cached_at) <= ?5)",
+                params![fts_query, normalized_type, feed_id, since, until],
                 |r| r.get(0),
             )?
         };
@@ -943,12 +1071,40 @@ impl Store {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<DigestItem>, usize)> {
-        let items = self.search_items(query, feed_id, tag, since, until, limit, offset)?;
+        self.search_items_filtered_with_total(
+            query,
+            feed_id,
+            tag,
+            None,
+            since,
+            until,
+            SearchSort::Relevance,
+            limit,
+            offset,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_items_filtered_with_total(
+        &self,
+        query: &str,
+        feed_id: Option<i64>,
+        tag: Option<&str>,
+        feed_type: Option<&str>,
+        since: Option<i64>,
+        until: Option<i64>,
+        sort: SearchSort,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<DigestItem>, usize)> {
+        let items = self.search_items_filtered(
+            query, feed_id, tag, feed_type, since, until, sort, limit, offset,
+        )?;
         let capped_limit = limit.min(MAX_PAGE_LIMIT);
         let total = if items.len() < capped_limit && (offset == 0 || !items.is_empty()) {
             offset.saturating_add(items.len())
         } else {
-            self.count_search_items(query, feed_id, tag, since, until)?
+            self.count_search_items_filtered(query, feed_id, tag, feed_type, since, until)?
         };
         Ok((items, total))
     }
@@ -2155,5 +2311,113 @@ mod tests {
             .unwrap();
         assert!(items.is_empty());
         assert_eq!(total, 2);
+    }
+
+    #[test]
+    fn filtered_digest_and_search_sort_newest() {
+        let store = Store::open_in_memory().unwrap();
+        let mut pod_input = sample_feed("https://example.com/pod.xml", "Example Podcast", &[]);
+        pod_input.feed_type = "podcast".into();
+        let pod_untagged = store.create_feed(pod_input, 1_000).unwrap();
+
+        let rss_tagged = store
+            .create_feed(
+                sample_feed("https://example.com/rss.xml", "Example News", &["news"]),
+                1_000,
+            )
+            .unwrap();
+
+        store
+            .upsert_items(
+                pod_untagged.id,
+                &[
+                    NewItem {
+                        guid: "ep-old".into(),
+                        title: "Topic Alpha Alpha Alpha".into(),
+                        link: None,
+                        author: None,
+                        summary: Some("Topic Alpha repeated for high BM25 score".into()),
+                        content_text: Some("Topic Alpha deep dive".into()),
+                        published_at: Some(1_100),
+                        audio_url: Some("https://cdn.example.com/ep-old.mp3".into()),
+                        audio_mime: Some("audio/mpeg".into()),
+                        duration_secs: Some(300),
+                        chapters_url: None,
+                        transcripts: Vec::new(),
+                        persons: Vec::new(),
+                        season: None,
+                        episode_number: Some(1),
+                    },
+                    NewItem {
+                        guid: "ep-new".into(),
+                        title: "Latest Topic Brief".into(),
+                        link: None,
+                        author: None,
+                        summary: Some("Short update".into()),
+                        content_text: None,
+                        published_at: Some(1_500),
+                        audio_url: Some("https://cdn.example.com/ep-new.mp3".into()),
+                        audio_mime: Some("audio/mpeg".into()),
+                        duration_secs: Some(120),
+                        chapters_url: None,
+                        transcripts: Vec::new(),
+                        persons: Vec::new(),
+                        season: None,
+                        episode_number: Some(2),
+                    },
+                ],
+                1_500,
+            )
+            .unwrap();
+
+        store
+            .upsert_items(
+                rss_tagged.id,
+                &[NewItem {
+                    guid: "art-1".into(),
+                    title: "Topic Article".into(),
+                    link: None,
+                    author: None,
+                    summary: Some("Topic news summary".into()),
+                    content_text: None,
+                    published_at: Some(1_600),
+                    audio_url: None,
+                    audio_mime: None,
+                    duration_secs: None,
+                    chapters_url: None,
+                    transcripts: Vec::new(),
+                    persons: Vec::new(),
+                    season: None,
+                    episode_number: None,
+                }],
+                1_600,
+            )
+            .unwrap();
+
+        // list_digest_filtered_with_total with feed_type="podcast" includes untagged podcast, excludes RSS.
+        let (digest_items, digest_total) = store
+            .list_digest_filtered_with_total(None, Some("podcast"), None, None, 10, 0)
+            .unwrap();
+        assert_eq!(digest_total, 2);
+        assert_eq!(digest_items.len(), 2);
+        assert!(digest_items.iter().all(|d| d.feed_id == pod_untagged.id));
+
+        // search_items_filtered_with_total with feed_type="podcast" and sort=Newest returns ep-new first.
+        let (search_items, search_total) = store
+            .search_items_filtered_with_total(
+                "Topic",
+                None,
+                None,
+                Some("podcast"),
+                None,
+                None,
+                SearchSort::Newest,
+                10,
+                0,
+            )
+            .unwrap();
+        assert_eq!(search_total, 2);
+        assert_eq!(search_items[0].item.guid, "ep-new");
+        assert_eq!(search_items[1].item.guid, "ep-old");
     }
 }

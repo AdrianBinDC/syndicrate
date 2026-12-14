@@ -28,7 +28,7 @@ use crate::service::{
     SyndicrateService,
 };
 use crate::skills::SkillRegistry;
-use crate::store::{DigestItem, FeedRecord, PurgeSummary, UpdateFeedPatch};
+use crate::store::{DigestItem, FeedRecord, PurgeSummary, SearchSort, UpdateFeedPatch};
 use crate::telemetry::TelemetrySnapshot;
 
 const DEFAULT_DIGEST_SUMMARY_MAX_CHARS: usize = 280;
@@ -65,6 +65,11 @@ pub struct ListFeedsArgs {
     pub tag: Option<String>,
     /// Optional feed type filter ("rss", "atom", "json", or "podcast").
     pub feed_type: Option<String>,
+    /// Optional case-insensitive substring filter matching feed title or URL.
+    pub query: Option<String>,
+    /// Include feed description in returned items (default: true). Set false for compact directory listings.
+    #[serde(default = "default_true")]
+    pub include_description: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -139,6 +144,8 @@ pub struct ReadFeedArgs {
 pub struct DigestArgs {
     /// Optional tag filter (e.g. "tech" or "podcasts").
     pub tag: Option<String>,
+    /// Optional feed type filter ("rss", "atom", "json", or "podcast").
+    pub feed_type: Option<String>,
     /// Only include items published on or after this RFC3339 timestamp (supports timezone offsets like "2026-12-09T00:00:00-05:00"), "YYYY-MM-DD" date, Unix seconds, or relative window like "24h" / "7d" (default: "7d").
     pub since: Option<String>,
     /// Only include items published on or before this RFC3339 timestamp (supports timezone offsets), "YYYY-MM-DD" date (23:59:59Z), Unix seconds, or relative window.
@@ -173,6 +180,10 @@ pub struct SearchItemsArgs {
     pub feed_id: Option<i64>,
     /// Optional tag filter.
     pub tag: Option<String>,
+    /// Optional feed type filter ("rss", "atom", "json", or "podcast").
+    pub feed_type: Option<String>,
+    /// Sort order: "relevance" (default, BM25 then newest) or "newest" (published/cached timestamp descending).
+    pub sort: Option<String>,
     /// Optional lower bound timestamp (RFC3339 with optional timezone offset, "YYYY-MM-DD", Unix seconds, or relative like "7d").
     pub since: Option<String>,
     /// Optional upper bound timestamp (RFC3339 with optional timezone offset, "YYYY-MM-DD" at 23:59:59Z, Unix seconds, or relative).
@@ -517,7 +528,7 @@ impl SyndicrateServer {
     #[tool(
         name = "list_feeds",
         title = "List Subscribed Feeds",
-        description = "List subscribed RSS, Atom, JSON, and podcast feeds, optionally filtered by tag or feed_type.",
+        description = "List subscribed RSS, Atom, JSON, and podcast feeds, optionally filtered by tag, feed_type, or title/URL substring query. Set include_description=false for compact directory listings.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -530,10 +541,27 @@ impl SyndicrateServer {
         Parameters(args): Parameters<ListFeedsArgs>,
     ) -> std::result::Result<Json<ListFeedsResponse>, ErrorData> {
         self.tracked("list_feeds", || async move {
-            let feeds = self
+            let mut feeds = self
                 .service
                 .list_feeds(args.tag.as_deref(), args.feed_type.as_deref())
                 .await?;
+            if let Some(q) = args
+                .query
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let needle = q.to_lowercase();
+                feeds.retain(|f| {
+                    f.title.to_lowercase().contains(&needle)
+                        || f.url.to_lowercase().contains(&needle)
+                });
+            }
+            if !args.include_description {
+                for feed in &mut feeds {
+                    feed.description = None;
+                }
+            }
             Ok(ListFeedsResponse {
                 count: feeds.len(),
                 feeds,
@@ -710,7 +738,7 @@ impl SyndicrateServer {
     #[tool(
         name = "get_digest",
         title = "Get Feed Digest",
-        description = "Build a chronological digest of recent articles and podcast episodes across all feeds or a specific tag (default window: last 7d). Returns `total` and `has_more` to signal when more matching items remain via `offset`. Includes RFC3339 published_at_iso timestamps, caps item summaries at 280 chars by default (override via summary_max_chars or set to 0 for full stored summary), and omits full content_text by default for compact payloads; set include_content=true to include it, include_summary=false for headline-only scans, or background_refresh=true for instant stale-while-revalidate responses.",
+        description = "Build a chronological digest of recent articles and podcast episodes across all feeds or filtered by tag and/or feed_type (default window: last 7d). Returns `total` and `has_more` to signal when more matching items remain via `offset`. Includes RFC3339 published_at_iso timestamps, caps item summaries at 280 chars by default (override via summary_max_chars or set to 0 for full stored summary), and omits full content_text by default for compact payloads; set include_content=true to include it, include_summary=false for headline-only scans, or background_refresh=true for instant stale-while-revalidate responses.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -751,8 +779,9 @@ impl SyndicrateServer {
 
             let digest_result = tokio::select! {
                 _ = ct.cancelled() => Err(SyndicrateError::Cancelled),
-                res = self.service.get_digest_with_options(
+                res = self.service.get_digest_filtered(
                     args.tag.as_deref(),
+                    args.feed_type.as_deref(),
                     since,
                     until,
                     args.limit,
@@ -793,7 +822,7 @@ impl SyndicrateServer {
     #[tool(
         name = "search_items",
         title = "Search Cached Items",
-        description = "Full-text search (SQLite FTS5) across cached articles and podcast episodes, optionally filtered by feed_id, tag, or since/until timestamps. Returns `count`, `total`, and `has_more` for pagination via `offset`. Includes RFC3339 published_at_iso timestamps and always searches full content_text while omitting it from returned items by default; set include_content=true to include it or include_summary=false for headline-only output.",
+        description = "Full-text search (SQLite FTS5) across cached articles and podcast episodes, optionally filtered by feed_id, tag, feed_type, or since/until timestamps, and sorted by \"relevance\" (default) or \"newest\". Returns `count`, `total`, and `has_more` for pagination via `offset`. Includes RFC3339 published_at_iso timestamps and always searches full content_text while omitting it from returned items by default; set include_content=true to include it or include_summary=false for headline-only output.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -810,14 +839,17 @@ impl SyndicrateServer {
             let since = parse_since(args.since.as_deref(), now)?;
             let until = parse_until(args.until.as_deref(), now)?;
             validate_time_range(since, until)?;
+            let sort = parse_search_sort(args.sort.as_deref())?;
             let (mut items, total) = self
                 .service
-                .search_items_with_total(
+                .search_items_filtered_with_total(
                     &args.query,
                     args.feed_id,
                     args.tag.as_deref(),
+                    args.feed_type.as_deref(),
                     since,
                     until,
+                    sort,
                     args.limit,
                     args.offset,
                 )
@@ -1390,6 +1422,19 @@ fn build_completion_info(
         .map_err(|e| ErrorData::internal_error(e, None))
 }
 
+fn parse_search_sort(raw: Option<&str>) -> AppResult<SearchSort> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(SearchSort::Relevance);
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "relevance" => Ok(SearchSort::Relevance),
+        "newest" => Ok(SearchSort::Newest),
+        other => Err(SyndicrateError::InvalidInput(format!(
+            "invalid sort {other:?}: expected \"relevance\" or \"newest\""
+        ))),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1435,5 +1480,20 @@ mod tests {
         assert!(parse_until(Some("not-a-date"), now).is_err());
         assert!(validate_time_range(Some(100), Some(100)).is_ok());
         assert!(validate_time_range(Some(101), Some(100)).is_err());
+    }
+
+    #[test]
+    fn parse_search_sort_variants() {
+        assert_eq!(parse_search_sort(None).unwrap(), SearchSort::Relevance);
+        assert_eq!(parse_search_sort(Some("")).unwrap(), SearchSort::Relevance);
+        assert_eq!(
+            parse_search_sort(Some("RELEVANCE")).unwrap(),
+            SearchSort::Relevance
+        );
+        assert_eq!(
+            parse_search_sort(Some("newest")).unwrap(),
+            SearchSort::Newest
+        );
+        assert!(parse_search_sort(Some("oldest")).is_err());
     }
 }
