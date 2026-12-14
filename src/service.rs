@@ -18,7 +18,7 @@ use crate::parser::parse_feed;
 use crate::security::{hash_identifier, redact_url, validate_feed_url};
 use crate::store::{
     format_unix_rfc3339, CreateFeedInput, DigestItem, FeedRecord, FetchMetadataUpdate, ItemRecord,
-    NewItem, PurgeSummary, Store, UpdateFeedPatch,
+    NewItem, PurgeSummary, SearchSort, Store, UpdateFeedPatch,
 };
 use crate::telemetry::{Telemetry, TelemetrySnapshot};
 
@@ -618,9 +618,38 @@ impl SyndicrateService {
         background_refresh: bool,
         progress_tx: Option<tokio::sync::mpsc::UnboundedSender<(usize, usize)>>,
     ) -> Result<DigestResponse> {
+        self.get_digest_filtered(
+            tag,
+            None,
+            since,
+            until,
+            limit,
+            offset,
+            refresh_stale,
+            background_refresh,
+            progress_tx,
+        )
+        .await
+    }
+
+    /// Generate a digest of recent items filtered by optional tag and feed_type,
+    /// supporting stale-while-revalidate `background_refresh` and optional progress updates.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn get_digest_filtered(
+        &self,
+        tag: Option<&str>,
+        feed_type: Option<&str>,
+        since: Option<i64>,
+        until: Option<i64>,
+        limit: usize,
+        offset: usize,
+        refresh_stale: bool,
+        background_refresh: bool,
+        progress_tx: Option<tokio::sync::mpsc::UnboundedSender<(usize, usize)>>,
+    ) -> Result<DigestResponse> {
         self.maybe_evict_expired().await?;
 
-        let feeds = self.list_feeds(tag, None).await?;
+        let feeds = self.list_feeds(tag, feed_type).await?;
         let now = self.now();
         let mut feeds_refreshed = 0usize;
         let mut stale_feeds_queued = 0usize;
@@ -670,8 +699,16 @@ impl SyndicrateService {
 
         let (items, total) = {
             let tag = tag.map(str::to_string);
+            let feed_type = feed_type.map(str::to_string);
             self.run_store(move |store| {
-                store.list_digest_with_total(tag.as_deref(), since, until, limit, offset)
+                store.list_digest_filtered_with_total(
+                    tag.as_deref(),
+                    feed_type.as_deref(),
+                    since,
+                    until,
+                    limit,
+                    offset,
+                )
             })
             .await?
         };
@@ -780,16 +817,47 @@ impl SyndicrateService {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<DigestItem>, usize)> {
+        self.search_items_filtered_with_total(
+            query,
+            feed_id,
+            tag,
+            None,
+            since,
+            until,
+            SearchSort::Relevance,
+            limit,
+            offset,
+        )
+        .await
+    }
+
+    /// Full-text search with optional `feed_type` filter and `sort` order, returning `(items, total)`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn search_items_filtered_with_total(
+        &self,
+        query: &str,
+        feed_id: Option<i64>,
+        tag: Option<&str>,
+        feed_type: Option<&str>,
+        since: Option<i64>,
+        until: Option<i64>,
+        sort: SearchSort,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<DigestItem>, usize)> {
         self.maybe_evict_expired().await?;
         let query = query.to_string();
         let tag = tag.map(str::to_string);
+        let feed_type = feed_type.map(str::to_string);
         self.run_store(move |store| {
-            store.search_items_with_total(
+            store.search_items_filtered_with_total(
                 &query,
                 feed_id,
                 tag.as_deref(),
+                feed_type.as_deref(),
                 since,
                 until,
+                sort,
                 limit,
                 offset,
             )
