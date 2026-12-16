@@ -178,6 +178,8 @@ Use an absolute path for `--env-file` so GUI MCP hosts can find `.env` regardles
 
 ## Development & Quality Checks (For Coding Agents)
 
+**Hard rule:** All new and modified code **must** follow the coding guidelines in [coding-guidelines.md](coding-guidelines.md) — think before coding, keep it simple, make surgical changes, and drive execution with verifiable success criteria. Read `coding-guidelines.md` before writing or modifying any code.
+
 If you are modifying code in this repository, run the same checks enforced by CI (`.github/workflows/ci.yml`):
 
 ```bash
