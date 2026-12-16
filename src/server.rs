@@ -895,24 +895,7 @@ impl SyndicrateServer {
             let until = parse_until(args.until.as_deref(), now)?;
             validate_time_range(since, until)?;
 
-            let progress_token = context.meta.get_progress_token();
-            let peer = context.peer.clone();
             let ct = context.ct.clone();
-
-            let (tx, forwarder) = if let Some(token) = progress_token {
-                let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(usize, usize)>();
-                let handle = tokio::spawn(async move {
-                    while let Some((completed, total)) = rx.recv().await {
-                        let param = ProgressNotificationParam::new(token.clone(), completed as f64)
-                            .with_total(total as f64)
-                            .with_message(format!("Refreshed {completed}/{total} stale feeds"));
-                        let _ = peer.notify_progress(param).await;
-                    }
-                });
-                (Some(tx), Some(handle))
-            } else {
-                (None, None)
-            };
 
             let request = crate::service::GroupDigestRequest {
                 tag: args.tag.clone(),
@@ -934,10 +917,6 @@ impl SyndicrateServer {
                 _ = ct.cancelled() => Err(SyndicrateError::Cancelled),
                 res = self.service.group_digest(request) => res,
             };
-            drop(tx);
-            if let Some(handle) = forwarder {
-                let _ = handle.await;
-            }
 
             let mut resp = result?;
             let max_chars = args

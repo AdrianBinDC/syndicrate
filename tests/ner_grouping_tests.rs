@@ -183,6 +183,13 @@ async fn dynamic_single_label_categories_grouping_with_uncategorized_and_cache_h
     assert!(labels.contains(&"AI & Hardware"));
     assert!(labels.contains(&"Uncategorized"));
 
+    // Verify top_entities aggregation for "AI & Hardware" group.
+    let ai_group = resp.groups.iter().find(|g| g.label == "AI & Hardware").unwrap();
+    assert_eq!(ai_group.top_entities.len(), 1);
+    assert_eq!(ai_group.top_entities[0].text, "NVIDIA");
+    assert_eq!(ai_group.top_entities[0].label, "organization");
+    assert_eq!(ai_group.top_entities[0].count, 2);
+
     // Second call: should hit the cache (wiremock .expect(1) means no more calls allowed).
     let req2 = syndicrate::service::GroupDigestRequest {
         tag: None,
