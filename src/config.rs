@@ -40,6 +40,12 @@ pub struct Config {
     pub skills_dir: Option<PathBuf>,
     /// Optional bearer token protecting the Streamable HTTP `/mcp` endpoint.
     pub http_auth_token: Option<String>,
+    /// Base URL of the GLiNER NER sidecar service (None = NER disabled).
+    pub ner_url: Option<String>,
+    /// Bearer token for authenticating with the NER sidecar service.
+    pub ner_auth_token: Option<String>,
+    /// HTTP request timeout in seconds for NER sidecar calls.
+    pub ner_timeout_secs: u64,
 }
 
 impl Default for Config {
@@ -65,6 +71,9 @@ impl Default for Config {
             log_format: "compact".to_string(),
             skills_dir: None,
             http_auth_token: None,
+            ner_url: None,
+            ner_auth_token: None,
+            ner_timeout_secs: 30,
         }
     }
 }
@@ -139,6 +148,16 @@ impl Config {
                 "SYNDICRATE_HTTP_TOKEN",
                 "SYNDICRATE_HTTP_TOKEN_FILE",
             )?,
+            ner_url: non_empty_env("SYNDICRATE_NER_URL"),
+            ner_auth_token: secret_from_env_or_file(
+                "SYNDICRATE_NER_TOKEN",
+                "SYNDICRATE_NER_TOKEN_FILE",
+            )?,
+            ner_timeout_secs: parse_env_u64(
+                "SYNDICRATE_NER_TIMEOUT_SECS",
+                defaults.ner_timeout_secs,
+            )
+            .max(1),
         })
     }
 
@@ -213,6 +232,9 @@ mod tests {
         assert!(!cfg.has_podcastindex_creds());
         assert!(cfg.skills_dir.is_none());
         assert!(cfg.http_auth_token.is_none());
+        assert!(cfg.ner_url.is_none());
+        assert!(cfg.ner_auth_token.is_none());
+        assert_eq!(cfg.ner_timeout_secs, 30);
     }
 
     #[test]
