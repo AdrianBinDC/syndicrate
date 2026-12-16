@@ -627,6 +627,10 @@ async fn duplex_mcp_group_digest_verifies_output_schema_and_telemetry() {
     let mut found_truncated = false;
     for group in groups1 {
         for item in group["items"].as_array().unwrap() {
+            assert!(
+                item.get("entities").is_none(),
+                "per-item entities should be omitted by default (include_item_entities=false)"
+            );
             if let Some(summary) = item["item"]["summary"].as_str() {
                 assert!(summary.chars().count() <= 40);
                 if summary.ends_with('…') {
@@ -640,12 +644,12 @@ async fn duplex_mcp_group_digest_verifies_output_schema_and_telemetry() {
         "expected long summary to be truncated to <= 40 chars"
     );
 
-    // Call 2 (warm cache): include_summary=false and include_item_entities=false strip
-    // summaries and per-item entity arrays while keeping group top_entities and model.
+    // Call 2 (warm cache): include_summary=false strips summaries and include_item_entities=true
+    // opts in to per-item entity arrays while keeping group top_entities and model.
     let args2 = json!({
         "categories": ["AI"],
         "include_summary": false,
-        "include_item_entities": false,
+        "include_item_entities": true,
         "since": "2026-12-01"
     })
     .as_object()
@@ -673,15 +677,18 @@ async fn duplex_mcp_group_digest_verifies_output_schema_and_telemetry() {
     let ai_group2 = groups2.iter().find(|g| g["label"] == "AI").unwrap();
     assert_eq!(ai_group2["top_entities"][0]["text"], "NVIDIA");
     assert_eq!(ai_group2["top_entities"][0]["count"], 2);
+    assert!(
+        !ai_group2["items"][0]["entities"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "per-item entities should be present when include_item_entities=true"
+    );
     for group in groups2 {
         for item in group["items"].as_array().unwrap() {
             assert!(
                 item["item"]["summary"].is_null(),
                 "summary should be null when include_summary=false"
-            );
-            assert!(
-                item.get("entities").is_none(),
-                "per-item entities should be omitted when include_item_entities=false"
             );
         }
     }
