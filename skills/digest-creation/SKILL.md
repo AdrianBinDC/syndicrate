@@ -74,6 +74,42 @@ Use `include_summary`, `summary_max_chars`, and `include_content` to control res
 - **Full stored summaries**: `include_summary: true, summary_max_chars: 0, include_content: false`
 - **With full content**: `include_summary: true, include_content: true`
 
+## Grouping & Categorization with `group_digest`
+
+`group_digest` builds the same digest window as `get_digest`, then uses the optional GLiNER2.5 NER sidecar to classify and cluster items into story groups. It requires `SYNDICRATE_NER_URL` to be configured (start the sidecar with `docker compose --profile ner-cpu up -d --build`, or `--profile ner-gpu` on CUDA hosts); without it the tool returns a clear "not configured" error.
+
+Two grouping modes:
+
+1. **Dynamic categories** — pass `categories` with your own zero-shot labels (e.g. `["AI & Hardware", "Security", "Markets"]`). Each item is bucketed into its best-matching category; items scoring below `classification_threshold` (default `0.35`) land in `"Uncategorized"`. Set `multi_label: true` to allow an item in multiple buckets.
+2. **Entity auto-clustering** — omit `categories`. The sidecar extracts entities (default types: `organization`, `product`, `technology`, `person`; narrow with `entity_types`) and items are clustered by shared entities. Tune extraction sensitivity with `threshold` (default `0.45`).
+
+The response contains `groups[]`, each with `label`, `grouping_basis` (`"category"` or `"entity"`), `item_count`, aggregated `top_entities`, and the grouped `items`. Analyses are cached in SQLite by schema + content hash, so repeated calls over unchanged content are fast (`analysis_cache_hits` in the response).
+
+For compact synthesis, set `include_summary: false`: groups then carry headline/link/timestamp metadata only — the cheapest way to get a story-level overview before drilling into individual groups.
+
+### Category Digest (compact)
+
+```json
+{
+  "since": "24h",
+  "categories": ["AI & Hardware", "Security", "Markets"],
+  "include_summary": false,
+  "include_content": false
+}
+```
+
+### Entity-Clustering Digest (omit `categories`)
+
+```json
+{
+  "tag": "tech",
+  "since": "7d",
+  "entity_types": ["organization", "product"],
+  "include_summary": false,
+  "include_content": false
+}
+```
+
 ## Best Practices
 
 1. **Use appropriate time windows**: Shorter windows (`24h`, `7d`) for daily digests, longer windows (`30d`, `90d`) for weekly/monthly reviews

@@ -15,16 +15,19 @@ Index of architecture, repository layout, and upstream API references for `syndi
 | `src/parser.rs` | RSS / Atom / JSON Feed normalization (`feed-rs`), `MM:SS` `<itunes:duration>` parsing, safe HTML stripping, and single-pass HTML entity decoding |
 | `src/security.rs` | SSRF URL/IP guard (blocks loopback, RFC1918, link-local, non-HTTP schemes) and deterministic URL redaction hashes for logs |
 | `src/telemetry.rs` | Zero-PII in-memory operational counters/latencies and strictly opt-in OTLP HTTP/JSON metrics export |
+| `src/ner.rs` | NER sidecar client trait (`ItemEnricher`), HTTP GLiNER client (`HttpGlinerEnricher`), schema/content hashing, and deterministic category/entity grouping engine |
 | `src/config.rs` | Environment variable & `.env` configuration loader |
 | `src/error.rs` | Domain error types and MCP `ErrorData` conversions |
 | `src/clients/podcastindex.rs` | PodcastIndex.org API client (SHA-1 auth, `/search/byterm`, `/podcasts/byfeedurl`, `/episodes/byfeedid`) |
 | `src/clients/apple.rs` | Apple iTunes Search API fallback client for podcast discovery |
 | `src/clients/feed.rs` | Direct HTTP feed fetcher (`reqwest`, rustls, response size cap, conditional `ETag`/`Last-Modified`, SSRF checks on redirects) |
 | `tests/integration_tests.rs` | Core end-to-end mocked tests (`wiremock` + in-memory SQLite, zero live network calls) |
+| `tests/ner_grouping_tests.rs` | Mocked `group_digest` end-to-end tests (mock `ItemEnricher` + in-memory SQLite, zero live network calls) |
 | `tests/podcastindex_tests.rs` | Mocked PodcastIndex feed/episode lookup, Podcasting 2.0 metadata, and fallback tests |
 | `tests/search_fallback_tests.rs` | Mocked PodcastIndex + Apple sparse-search supplement and deduplication tests |
 | `tests/preview_feed_tests.rs` | Mocked read-only `preview_feed` tests (PodcastIndex, direct RSS/JSON fallback, SSRF, MCP wire schema) |
 | `tests/skills_tests.rs` | End-to-end duplex MCP tests for SEP-2640 Skills extension (`skills/list`, `skills/get`, `resources/read`, `resources/directory/read`, and traversal guards) |
+| `sidecar/` | `syndicrate-ner` crate: standalone GLiNER2.5 NER sidecar service (`gliner-rs` + Candle, axum HTTP API, CPU and CUDA Dockerfiles) |
 
 ## Architecture (UML)
 
@@ -56,7 +59,7 @@ classDiagram
 
     McpClient --> HttpTransport : JSON-RPC /mcp
     HttpTransport --> SyndicrateServer : rmcp Service
-    SyndicrateServer --> SyndicrateService : 12 tools + 3 resources
+    SyndicrateServer --> SyndicrateService : 14 tools + 3 resources
     SyndicrateService --> Store : feeds, items, FTS5, search_cache
     SyndicrateService --> Telemetry : zero-PII counters & latencies
     SyndicrateService --> PodcastDirectory
@@ -116,6 +119,39 @@ sequenceDiagram
     end
 ```
 
+### NER Sidecar (`group_digest`)
+
+The optional GLiNER2.5 NER sidecar (`sidecar/`, deployed via the `ner-cpu` / `ner-gpu` Docker Compose profiles) keeps the core binary ML-free: `syndicrate` calls it over HTTP on the internal `syndicrate-net` network (alias `ner`, port 8090, no published host ports).
+
+```mermaid
+sequenceDiagram
+    actor Client as MCP Client
+    participant Svc as SyndicrateService
+    participant DB as SQLite Store
+    participant NER as syndicrate-ner Sidecar
+
+    Client->>Svc: group_digest(tag, since, categories?, entity_types?, ...)
+    alt SYNDICRATE_NER_URL not configured
+        Svc-->>Client: Error "NER sidecar is not configured"
+    else Sidecar configured
+        Svc->>DB: digest items (stale feeds refreshed per refresh_stale)
+        Svc->>Svc: schema hash + per-item content hashes
+        Svc->>DB: get_item_analyses (cache lookup by schema + content hash)
+        opt Cache misses
+            Svc->>NER: POST /v1/analyze (batched texts, optional Bearer token)
+            NER-->>Svc: per-item categories + entities
+            Svc->>DB: upsert_item_analyses
+        end
+        Svc->>Svc: deterministic grouping (category buckets or entity clusters)
+        Svc-->>Client: groups with label, grouping_basis, item_count, top_entities, items
+    end
+```
+
+- **Category mode:** pass `categories` (zero-shot labels) — items are bucketed by best-matching category; items below `classification_threshold` (default `0.35`) fall into `"Uncategorized"`.
+- **Entity mode:** omit `categories` — items are clustered by shared extracted entities (`organization`, `product`, `technology`, `person` by default; `threshold` default `0.45`).
+- **Analysis caching:** results are cached in SQLite keyed by schema hash + content hash, so unchanged content is never re-analyzed.
+- **Privacy:** only aggregate counts, durations, and `is_error` are logged; entity text and category labels never reach logs or telemetry.
+
 ## Data Flow Overview
 
 1. **Podcast Discovery (`search_podcasts`):** Checks local SQLite `search_cache` → queries PodcastIndex `/search/byterm` (`similar=true`, `fulltext=true`) when credentials are set → automatically falls back to Apple iTunes Search API if credentials are absent or PodcastIndex fails.
@@ -126,7 +162,8 @@ sequenceDiagram
    - `get_digest` refreshes stale feeds concurrently (bounded semaphore) rather than serially.
    - On refresh, indexed podcasts use PodcastIndex `/podcasts/byfeedurl` → `/episodes/byfeedid` (capturing Podcasting 2.0 transcripts, chapters, persons, season/episode numbers) and cache `podcastindex_id`.
    - Unindexed feeds (blogs, news, Atom, JSON Feed) or PodcastIndex errors fall back automatically to direct HTTP fetch with conditional `ETag` / `If-Modified-Since` (`304 Not Modified`) and stale-cache fallback on transient outages.
-3. **Privacy Model:** Logs never emit feed URLs, titles, search queries, or API secrets (URLs are logged only as `url#<sha256-prefix>`, and tool-call `INFO` logs record strictly `tool`, `duration_ms`, `payload_bytes`, and `is_error`). Telemetry is strictly aggregate and local unless `SYNDICRATE_OTLP_ENDPOINT` is explicitly configured.
+3. **NER Grouping (`group_digest`):** Builds a digest window, then classifies/clusters items via the optional GLiNER2.5 sidecar (`SYNDICRATE_NER_URL`). Analyses are cached in SQLite by schema + content hash; grouping is deterministic (category buckets or entity clusters). Errors when the sidecar is not configured; all other tools are unaffected.
+4. **Privacy Model:** Logs never emit feed URLs, titles, search queries, or API secrets (URLs are logged only as `url#<sha256-prefix>`, and tool-call `INFO` logs record strictly `tool`, `duration_ms`, `payload_bytes`, and `is_error`). Telemetry is strictly aggregate and local unless `SYNDICRATE_OTLP_ENDPOINT` is explicitly configured.
 
 ## Upstream API Specifications
 

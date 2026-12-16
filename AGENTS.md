@@ -54,6 +54,12 @@ All settings are loaded from environment variables (and `.env` via `dotenvy`; ex
 | `SYNDICRATE_OTLP_ENDPOINT` | *(unset)* | Opt-in OTLP/HTTP JSON metrics endpoint (off by default; zero phoning home) |
 | `SYNDICRATE_OTLP_EXPORT_INTERVAL_SECS` | `60` | OTLP export interval in seconds when `SYNDICRATE_OTLP_ENDPOINT` is set (min `10`) |
 | `SYNDICRATE_ALLOW_PRIVATE_NETWORKS` | *(unset / SSRF guard ON)* | Set to `true` only in local dev/testing to allow loopback/private network feed URLs |
+| `SYNDICRATE_NER_URL` | *(unset)* | Optional base URL of the GLiNER2.5 NER sidecar (e.g. `http://ner:8090` in Docker Compose); enables the `group_digest` tool |
+| `SYNDICRATE_NER_TOKEN` | *(unset)* | Optional bearer token sent to the NER sidecar (must match the sidecar's own `SYNDICRATE_NER_TOKEN`) |
+| `SYNDICRATE_NER_TOKEN_FILE` | *(unset)* | Optional path to a file containing the sidecar bearer token (takes precedence over `SYNDICRATE_NER_TOKEN`) |
+| `SYNDICRATE_NER_TIMEOUT_SECS` | `30` | Outbound request timeout for NER sidecar calls in seconds (min `1`) |
+| `SYNDICRATE_NER_MODEL_VARIANT` | `multi` | *(sidecar)* GLiNER2.5 model variant: `multi`, `base`, or `small` |
+| `SYNDICRATE_CUDA_COMPUTE_CAP` | `121` | *(sidecar build)* CUDA compute capability passed to `sidecar/Dockerfile.cuda` (default `121` = DGX Spark GB10) |
 | `SYNDICRATE_SKILLS_DIR` | *(unset / built-in embedded)* | Optional directory path to load MCP skills (`io.modelcontextprotocol/skills`) from disk instead of the compile-time embedded defaults (`/usr/share/syndicrate/skills` in Docker) |
 
 ## Step 2 — Build and Run
@@ -100,6 +106,31 @@ Or run in Streamable HTTP mode:
 
 ```bash
 ./target/release/syndicrate --http --bind 127.0.0.1:8088
+```
+
+### Option D — NER Sidecar via Docker Compose Profiles (Optional)
+
+The `group_digest` tool can classify and cluster digest items with a GLiNER2.5 NER sidecar (`syndicrate-ner`, a separate crate in `sidecar/`). The sidecar is opt-in via Docker Compose profiles, joins the internal `syndicrate-net` network under the alias `ner`, and publishes no host ports:
+
+```bash
+# CPU-only sidecar (enable alongside the main service)
+SYNDICRATE_NER_URL=http://ner:8090 docker compose --profile ner-cpu up -d --build
+
+# CUDA sidecar (requires the NVIDIA Container Toolkit; DGX Spark GB10 = compute capability 121)
+SYNDICRATE_NER_URL=http://ner:8090 docker compose --profile ner-gpu up -d --build
+```
+
+- The first start downloads the GLiNER2.5 model into the persistent `syndicrate-ner-models` volume (cached across restarts; `start_period` allows time for the download).
+- Set `SYNDICRATE_NER_TOKEN` in `.env` to require a bearer token on sidecar calls — `docker-compose.yml` passes the same value to both services.
+- `SYNDICRATE_NER_MODEL_VARIANT` (`multi` | `base` | `small`) selects the sidecar model; `SYNDICRATE_CUDA_COMPUTE_CAP` overrides the CUDA build target.
+- Without `SYNDICRATE_NER_URL`, `group_digest` returns a clear "not configured" error and every other tool is unaffected.
+
+```mermaid
+flowchart LR
+    Client["MCP Client"] -->|"JSON-RPC /mcp"| Main["syndicrate :8088"]
+    Main -->|"SQLite + FTS5"| DB[("syndicrate-data volume")]
+    Main -->|"POST /v1/analyze<br/>http://ner:8090 (internal network)"| NER["syndicrate-ner sidecar<br/>(profiles: ner-cpu / ner-gpu)"]
+    NER -->|"model cache"| Vol[("syndicrate-ner-models volume")]
 ```
 
 ## Step 3 — Connect Your MCP Client
@@ -186,7 +217,12 @@ If you are modifying code in this repository, run the same checks enforced by CI
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
+cargo fmt --manifest-path sidecar/Cargo.toml --all -- --check
+cargo clippy --manifest-path sidecar/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path sidecar/Cargo.toml --all-targets
 ```
+
+The `sidecar/` crate (`syndicrate-ner`) is a separate Cargo package with its own lockfile; always run its checks with `--manifest-path sidecar/Cargo.toml`.
 
 ### Invariants to Preserve
 
@@ -205,3 +241,4 @@ See [docs/README.md](docs/README.md) for the full architecture diagrams, reposit
 - **Podcast search uses Apple instead of PodcastIndex:** Confirm both `PODCASTINDEX_API_KEY` and `PODCASTINDEX_API_SECRET` are non-empty in the container/process environment, then restart the server.
 - **Feed URL rejected as unsafe:** The SSRF guard intentionally blocks `localhost`, private/RFC1918 IPs, link-local addresses, `.local`/`.internal` hostnames, and non-`http(s)` schemes. Only set `SYNDICRATE_ALLOW_PRIVATE_NETWORKS=true` for local development or mock servers.
 - **Stale items after purging cache:** Use `purge_cache` with `{"all": true}` to clear cached items, search results, and per-feed `ETag`/`Last-Modified` validators so the next read repopulates items cleanly without deleting subscriptions.
+- **`group_digest` reports the NER sidecar is not configured:** Set `SYNDICRATE_NER_URL=http://ner:8090` in `.env` and start the sidecar with `docker compose --profile ner-cpu up -d --build` (or `--profile ner-gpu` on CUDA hosts). Verify with `docker compose --profile ner-cpu ps` — the sidecar health-checks `GET http://127.0.0.1:8090/health` and the first start may take several minutes to download the model.
