@@ -8,7 +8,7 @@ Index of architecture, repository layout, and upstream API references for `syndi
 |---|---|
 | `src/main.rs` | CLI entry point (`--http` Streamable HTTP or `--stdio`), config loading, background cache sweeper, optional OTLP exporter |
 | `src/http.rs` | Axum Streamable HTTP server (`/mcp`, `/health`) with graceful `SIGTERM`/`SIGINT` shutdown |
-| `src/server.rs` | MCP `ServerHandler`, tool router (12 tools), MCP resources (`rss://feeds`, `rss://stats`, `rss://feeds/{id}/items`, `skill://...`), Skills extension (`io.modelcontextprotocol/skills`), and `serverInfo` |
+| `src/server.rs` | MCP `ServerHandler`, tool router (14 tools), MCP resources (`rss://feeds`, `rss://stats`, `rss://feeds/{id}/items`, `skill://...`), Skills extension (`io.modelcontextprotocol/skills`), and `serverInfo` |
 | `src/skills.rs` | SEP-2640 skill registry (`rmcp::handler::server::skill_catalog::SkillCatalog` for `SYNDICRATE_SKILLS_DIR` + compile-time embedded default skills) |
 | `src/service.rs` | Core orchestration: subscription lifecycle, freshness TTL caching, PodcastIndex-first refresh with direct-RSS fallback, digests, and search |
 | `src/store.rs` | SQLite persistence (WAL mode), FTS5 full-text index + triggers, search cache, retention eviction, and idempotent schema migrations |
