@@ -25,7 +25,7 @@ pub struct ExtractedEntity {
 }
 
 /// Per-item analysis result returned by the sidecar for one input text.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
 pub struct ItemAnalysis {
     #[serde(default)]
     pub categories: Vec<ScoredCategory>,

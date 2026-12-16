@@ -14,6 +14,10 @@ use crate::clients::{
 };
 use crate::config::Config;
 use crate::error::{Result, SyndicrateError};
+use crate::ner::{
+    self, AnalyzeRequest, GroupedDigestItem, GroupedDigestResponse, ItemEnricher,
+    DEFAULT_ENTITY_TYPES,
+};
 use crate::parser::parse_feed;
 use crate::security::{hash_identifier, redact_url, validate_feed_url};
 use crate::store::{
@@ -115,6 +119,24 @@ pub struct DigestResponse {
     pub items: Vec<DigestItem>,
 }
 
+/// Request parameters for the `group_digest` service method.
+#[derive(Debug, Clone)]
+pub struct GroupDigestRequest {
+    pub tag: Option<String>,
+    pub feed_type: Option<String>,
+    pub since: Option<i64>,
+    pub until: Option<i64>,
+    pub limit: usize,
+    pub offset: usize,
+    pub categories: Option<Vec<String>>,
+    pub multi_label: bool,
+    pub entity_types: Option<Vec<String>>,
+    pub threshold: Option<f32>,
+    pub classification_threshold: Option<f32>,
+    pub refresh_stale: bool,
+    pub background_refresh: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct PodcastSearchToolResponse {
     pub provider: String,
@@ -132,6 +154,7 @@ pub struct SyndicrateService {
     telemetry: Arc<Telemetry>,
     clock: Clock,
     last_sweep_at: Arc<AtomicI64>,
+    enricher: Option<Arc<dyn ItemEnricher>>,
 }
 
 impl SyndicrateService {
@@ -161,7 +184,13 @@ impl SyndicrateService {
             telemetry,
             clock,
             last_sweep_at: Arc::new(AtomicI64::new(i64::MIN)),
+            enricher: None,
         }
+    }
+
+    pub fn with_enricher(mut self, enricher: Arc<dyn ItemEnricher>) -> Self {
+        self.enricher = Some(enricher);
+        self
     }
 
     pub fn telemetry(&self) -> Arc<Telemetry> {
@@ -752,6 +781,245 @@ impl SyndicrateService {
             total,
             has_more,
             items,
+        })
+    }
+
+    /// Group recent digest items by NER sidecar categories or entities, with SQLite-backed
+    /// analysis caching to avoid re-analyzing unchanged content.
+    pub async fn group_digest(&self, req: GroupDigestRequest) -> Result<GroupedDigestResponse> {
+        let enricher = self.enricher.as_ref().ok_or_else(|| {
+            SyndicrateError::ProviderUnavailable(
+                "NER sidecar is not configured; set SYNDICRATE_NER_URL and start the ner-cpu or ner-gpu Docker Compose profile".into(),
+            )
+        })?;
+
+        // Normalize categories: trim, drop empty, dedup preserving order.
+        let mut categories: Vec<String> = Vec::new();
+        if let Some(cats) = &req.categories {
+            for c in cats {
+                let trimmed = c.trim();
+                if !trimmed.is_empty() && !categories.contains(&trimmed.to_string()) {
+                    categories.push(trimmed.to_string());
+                }
+            }
+        }
+
+        // Normalize entity_types: when None, default to DEFAULT_ENTITY_TYPES; when Some, trim/drop empty/dedup.
+        let entity_types: Vec<String> = match &req.entity_types {
+            None => DEFAULT_ENTITY_TYPES.iter().map(|s| s.to_string()).collect(),
+            Some(types) => {
+                let mut result: Vec<String> = Vec::new();
+                for t in types {
+                    let trimmed = t.trim();
+                    if !trimmed.is_empty() && !result.contains(&trimmed.to_string()) {
+                        result.push(trimmed.to_string());
+                    }
+                }
+                result
+            }
+        };
+
+        if categories.is_empty() && entity_types.is_empty() {
+            return Err(SyndicrateError::InvalidInput(
+                "provide at least one category or entity_type".into(),
+            ));
+        }
+
+        let threshold = req.threshold.unwrap_or(0.45);
+        let classification_threshold = req.classification_threshold.unwrap_or(0.35);
+        let multi_label = req.multi_label;
+
+        // Fetch digest items (refreshes stale feeds).
+        let digest = self
+            .get_digest_filtered(
+                req.tag.as_deref(),
+                req.feed_type.as_deref(),
+                req.since,
+                req.until,
+                req.limit,
+                req.offset,
+                req.refresh_stale,
+                req.background_refresh,
+                None,
+            )
+            .await?;
+
+        if digest.items.is_empty() {
+            return Ok(GroupedDigestResponse {
+                grouping_mode: if categories.is_empty() {
+                    "entity".to_string()
+                } else {
+                    "category".to_string()
+                },
+                model: String::new(),
+                feeds_checked: digest.feeds_checked,
+                feeds_refreshed: digest.feeds_refreshed,
+                stale_feeds_queued: digest.stale_feeds_queued,
+                cache_hits: digest.cache_hits,
+                refresh_errors: digest.refresh_errors,
+                total_in_window: digest.total,
+                items_analyzed: 0,
+                analysis_cache_hits: 0,
+                has_more: digest.has_more,
+                groups: vec![],
+            });
+        }
+
+        // Compute schema hash and per-item analysis text + content hash.
+        let schema_hash = ner::compute_schema_hash(
+            &categories,
+            &entity_types,
+            multi_label,
+            threshold,
+            classification_threshold,
+        );
+
+        let item_ids: Vec<i64> = digest.items.iter().map(|d| d.item.id).collect();
+        let texts: Vec<String> = digest
+            .items
+            .iter()
+            .map(|d| ner::build_analysis_text(&d.item))
+            .collect();
+        let content_hashes: Vec<String> =
+            texts.iter().map(|t| ner::compute_content_hash(t)).collect();
+
+        // Look up cached analyses.
+        let schema_hash_for_lookup = schema_hash.clone();
+        let cached = self
+            .run_store(move |store| store.get_item_analyses(&item_ids, &schema_hash_for_lookup))
+            .await?;
+
+        // Partition into cache hits and misses.
+        let mut grouped_items: Vec<GroupedDigestItem> = Vec::with_capacity(digest.items.len());
+        let mut miss_indices: Vec<usize> = Vec::new();
+        let mut cache_hit_count = 0usize;
+
+        for (idx, digest_item) in digest.items.iter().enumerate() {
+            let content_hash = &content_hashes[idx];
+            if let Some(cached_analysis) = cached.get(&digest_item.item.id) {
+                if cached_analysis.content_hash == *content_hash {
+                    // Try to parse cached payload as ItemAnalysis.
+                    if let Ok(analysis) =
+                        serde_json::from_str::<ner::ItemAnalysis>(&cached_analysis.payload_json)
+                    {
+                        grouped_items.push(GroupedDigestItem {
+                            feed_id: digest_item.feed_id,
+                            feed_title: digest_item.feed_title.clone(),
+                            feed_tags: digest_item.feed_tags.clone(),
+                            item: digest_item.item.clone(),
+                            categories: analysis.categories,
+                            entities: analysis.entities,
+                        });
+                        cache_hit_count += 1;
+                        continue;
+                    }
+                }
+            }
+            miss_indices.push(idx);
+        }
+
+        // Call sidecar for cache misses.
+        let mut model = String::new();
+        let mut items_analyzed = 0usize;
+
+        if !miss_indices.is_empty() {
+            let miss_texts: Vec<String> = miss_indices.iter().map(|&i| texts[i].clone()).collect();
+            let miss_content_hashes: Vec<String> = miss_indices
+                .iter()
+                .map(|&i| content_hashes[i].clone())
+                .collect();
+
+            let analyze_req = AnalyzeRequest {
+                texts: miss_texts,
+                categories: categories.clone(),
+                multi_label,
+                entity_types: entity_types.clone(),
+                threshold,
+                classification_threshold,
+            };
+
+            let start = Instant::now();
+            let analyze_resp = enricher.analyze(&analyze_req).await?;
+            let elapsed_ms = start.elapsed().as_millis() as u64;
+            model = analyze_resp.model.clone();
+            items_analyzed = analyze_resp.results.len();
+
+            self.telemetry.record_ner_batch(
+                items_analyzed as u64,
+                cache_hit_count as u64,
+                elapsed_ms,
+                false,
+            );
+
+            // Build grouped items from sidecar results and persist to cache.
+            let mut cache_entries: Vec<(i64, String, String)> = Vec::new();
+            for (result_idx, &item_idx) in miss_indices.iter().enumerate() {
+                let digest_item = &digest.items[item_idx];
+                let analysis = analyze_resp
+                    .results
+                    .get(result_idx)
+                    .cloned()
+                    .unwrap_or_default();
+                let payload_json = serde_json::to_string(&analysis).unwrap_or_default();
+
+                cache_entries.push((
+                    digest_item.item.id,
+                    miss_content_hashes[result_idx].clone(),
+                    payload_json.clone(),
+                ));
+
+                grouped_items.push(GroupedDigestItem {
+                    feed_id: digest_item.feed_id,
+                    feed_title: digest_item.feed_title.clone(),
+                    feed_tags: digest_item.feed_tags.clone(),
+                    item: digest_item.item.clone(),
+                    categories: analysis.categories,
+                    entities: analysis.entities,
+                });
+            }
+
+            // Persist misses to cache.
+            let now = self.now();
+            let model_clone = model.clone();
+            let schema_hash_clone = schema_hash.clone();
+            self.run_store(move |store| {
+                store.upsert_item_analyses(&schema_hash_clone, &model_clone, &cache_entries, now)
+            })
+            .await?;
+        } else {
+            // All hits: record telemetry with zero analyzed items.
+            self.telemetry
+                .record_ner_batch(0, cache_hit_count as u64, 0, false);
+        }
+
+        // Sort grouped_items by item.id for deterministic grouping.
+        let mut final_grouped = grouped_items;
+        final_grouped.sort_by_key(|g| g.item.id);
+
+        // Group by categories or entities.
+        let groups = if !categories.is_empty() {
+            ner::group_by_categories(final_grouped, multi_label, classification_threshold)
+        } else {
+            ner::group_by_entities(final_grouped)
+        };
+
+        Ok(GroupedDigestResponse {
+            grouping_mode: if categories.is_empty() {
+                "entity".to_string()
+            } else {
+                "category".to_string()
+            },
+            model,
+            feeds_checked: digest.feeds_checked,
+            feeds_refreshed: digest.feeds_refreshed,
+            stale_feeds_queued: digest.stale_feeds_queued,
+            cache_hits: digest.cache_hits,
+            refresh_errors: digest.refresh_errors,
+            total_in_window: digest.total,
+            items_analyzed,
+            analysis_cache_hits: cache_hit_count,
+            has_more: digest.has_more,
+            groups,
         })
     }
 
