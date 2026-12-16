@@ -76,8 +76,8 @@ async fn main() -> anyhow::Result<()> {
 
 fn init_logging() {
     let log_format = std::env::var("SYNDICRATE_LOG_FORMAT").unwrap_or_default();
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("syndicrate_ner=info,warn"));
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("syndicrate_ner=info,warn"));
 
     if log_format.eq_ignore_ascii_case("json") {
         let _ = tracing_subscriber::fmt()
