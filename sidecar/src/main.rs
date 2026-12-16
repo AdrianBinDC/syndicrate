@@ -96,22 +96,74 @@ fn init_logging() {
     }
 }
 
+fn resolve_token(
+    direct: Option<String>,
+    file_path: Option<std::path::PathBuf>,
+) -> anyhow::Result<Option<String>> {
+    if let Some(path) = file_path {
+        let contents = std::fs::read_to_string(&path)
+            .map_err(|e| anyhow::anyhow!("failed to read token file '{}': {e}", path.display()))?;
+        let trimmed = contents.trim().to_string();
+        if trimmed.is_empty() {
+            anyhow::bail!("token file '{}' is empty", path.display());
+        }
+        return Ok(Some(trimmed));
+    }
+
+    Ok(direct
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
+
 fn load_token() -> anyhow::Result<Option<String>> {
-    if let Ok(path) = std::env::var("SYNDICRATE_NER_TOKEN_FILE") {
-        let token = std::fs::read_to_string(&path)
-            .map_err(|e| anyhow::anyhow!("failed to read token file '{path}': {e}"))?;
-        let token = token.trim().to_string();
-        if !token.is_empty() {
-            return Ok(Some(token));
-        }
+    let file_path = std::env::var_os("SYNDICRATE_NER_TOKEN_FILE")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from);
+    let direct = std::env::var("SYNDICRATE_NER_TOKEN").ok();
+    resolve_token(direct, file_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_token_direct_fallback_and_trimming() {
+        assert_eq!(resolve_token(None, None).unwrap(), None);
+        assert_eq!(resolve_token(Some("   ".into()), None).unwrap(), None);
+        assert_eq!(
+            resolve_token(Some("  tok-123 \n".into()), None).unwrap(),
+            Some("tok-123".to_string())
+        );
     }
 
-    if let Ok(token) = std::env::var("SYNDICRATE_NER_TOKEN") {
-        let token = token.trim().to_string();
-        if !token.is_empty() {
-            return Ok(Some(token));
-        }
-    }
+    #[test]
+    fn resolve_token_file_takes_precedence_and_fails_closed() {
+        let dir = std::env::temp_dir();
+        let valid = dir.join(format!(
+            "syndicrate_ner_tok_valid_{}.txt",
+            std::process::id()
+        ));
+        let empty = dir.join(format!(
+            "syndicrate_ner_tok_empty_{}.txt",
+            std::process::id()
+        ));
+        let missing = dir.join(format!(
+            "syndicrate_ner_tok_missing_{}.txt",
+            std::process::id()
+        ));
 
-    Ok(None)
+        std::fs::write(&valid, "  file-secret \n").unwrap();
+        std::fs::write(&empty, "   \n").unwrap();
+
+        assert_eq!(
+            resolve_token(Some("direct".into()), Some(valid.clone())).unwrap(),
+            Some("file-secret".to_string())
+        );
+        assert!(resolve_token(Some("direct".into()), Some(empty.clone())).is_err());
+        assert!(resolve_token(Some("direct".into()), Some(missing)).is_err());
+
+        let _ = std::fs::remove_file(valid);
+        let _ = std::fs::remove_file(empty);
+    }
 }

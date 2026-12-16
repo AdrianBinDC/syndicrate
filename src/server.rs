@@ -115,6 +115,9 @@ pub struct PreviewFeedArgs {
     /// Include full article/episode `content_text` on returned items (default: false, returning compact metadata and `summary`).
     #[serde(default)]
     pub include_content: bool,
+    /// Include per-item `entities` arrays on returned items (default: true). Set to false for compact payloads that keep group-level `top_entities` while omitting per-item entity lists.
+    #[serde(default = "default_true")]
+    pub include_item_entities: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -143,6 +146,9 @@ pub struct ReadFeedArgs {
     /// Include full article/episode `content_text` on returned items (default: false, returning compact metadata and `summary`).
     #[serde(default)]
     pub include_content: bool,
+    /// Include per-item `entities` arrays on returned items (default: true). Set to false for compact payloads that keep group-level `top_entities` while omitting per-item entity lists.
+    #[serde(default = "default_true")]
+    pub include_item_entities: bool,
 }
 
 #[derive(Debug, Deserialize, Default, JsonSchema)]
@@ -175,6 +181,9 @@ pub struct DigestArgs {
     /// Include full article/episode `content_text` on returned items (default: false, returning compact metadata and `summary`).
     #[serde(default)]
     pub include_content: bool,
+    /// Include per-item `entities` arrays on returned items (default: true). Set to false for compact payloads that keep group-level `top_entities` while omitting per-item entity lists.
+    #[serde(default = "default_true")]
+    pub include_item_entities: bool,
 }
 
 #[derive(Debug, Deserialize, Default, JsonSchema)]
@@ -218,6 +227,9 @@ pub struct GroupDigestArgs {
     /// Include full article/episode `content_text` on returned items (default: false, returning compact metadata and `summary`).
     #[serde(default)]
     pub include_content: bool,
+    /// Include per-item `entities` arrays on returned items (default: true). Set to false for compact payloads that keep group-level `top_entities` while omitting per-item entity lists.
+    #[serde(default = "default_true")]
+    pub include_item_entities: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -875,7 +887,7 @@ impl SyndicrateServer {
     #[tool(
         name = "group_digest",
         title = "Group & Categorize Feed Digest",
-        description = "Build a digest of recent articles and podcast episodes, then group them by NER sidecar categories or entity-driven story clustering. Requires SYNDICRATE_NER_URL to be configured. Returns groups with `label`, `grouping_basis` (category or entity), `item_count`, `top_entities`, and the grouped items. Supports SQLite-backed analysis caching to avoid re-analyzing unchanged content. Set `categories` for zero-shot classification, or omit for entity clustering. Includes RFC3339 published_at_iso timestamps, caps item summaries at 280 chars by default (override via summary_max_chars or set to 0 for full stored summary), and omits full content_text by default for compact payloads; set include_content=true to include it, include_summary=false for headline-only scans, or background_refresh=true for instant stale-while-revalidate responses.",
+        description = "Build a digest of recent articles and podcast episodes, then group them by NER sidecar categories or entity-driven story clustering. Requires SYNDICRATE_NER_URL to be configured. Returns groups with `label`, `grouping_basis` (category or entity), `item_count`, `top_entities`, and the grouped items. Supports SQLite-backed analysis caching to avoid re-analyzing unchanged content. Set `categories` for zero-shot classification, or omit for entity clustering. Includes RFC3339 published_at_iso timestamps, caps item summaries at 280 chars by default (override via summary_max_chars or set to 0 for full stored summary), and omits full content_text by default for compact payloads; set include_content=true to include it, include_summary=false for headline-only scans, include_item_entities=false to omit per-item entity arrays while keeping group top_entities, or background_refresh=true for instant stale-while-revalidate responses.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -922,11 +934,18 @@ impl SyndicrateServer {
             let max_chars = args
                 .summary_max_chars
                 .unwrap_or(DEFAULT_DIGEST_SUMMARY_MAX_CHARS);
-            if !args.include_content || !args.include_summary || max_chars > 0 {
+            if !args.include_content
+                || !args.include_summary
+                || !args.include_item_entities
+                || max_chars > 0
+            {
                 for group in &mut resp.groups {
                     for entry in &mut group.items {
                         if !args.include_content {
                             entry.item.content_text = None;
+                        }
+                        if !args.include_item_entities {
+                            entry.entities.clear();
                         }
                         if !args.include_summary {
                             entry.item.summary = None;

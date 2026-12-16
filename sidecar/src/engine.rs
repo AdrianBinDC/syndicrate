@@ -230,6 +230,25 @@ impl GlinerEngine {
         let dtype = if use_fp16 { DType::F16 } else { DType::F32 };
         let model = GLiNER2::load(&model_dir, &device, dtype)?;
 
+        if use_cuda {
+            let warmup_start = std::time::Instant::now();
+            let warmup_schema = Schema::new()
+                .entities(["organization"])
+                .classification(ClassificationSpec::new("category", ["general"]));
+            let warmup_opts = ExtractOptions {
+                threshold: 0.5,
+                include_confidence: true,
+                include_spans: false,
+                overlap_policy: None,
+                max_words: Some(max_words.min(32)),
+            };
+            let _ = model.extract_batch(&["warmup"], &warmup_schema, &warmup_opts);
+            tracing::info!(
+                warmup_ms = warmup_start.elapsed().as_millis() as u64,
+                "completed CUDA warmup inference"
+            );
+        }
+
         let model_name = if let Some(path) = explicit_path {
             path.to_string()
         } else {
@@ -241,6 +260,7 @@ impl GlinerEngine {
                 .unwrap_or_else(|| "fastino/gliner2.5-multi-v1".to_string())
         };
 
+        let batch_size = batch_size.max(1);
         let info = ModelInfo {
             model: model_name,
             device: if use_cuda {

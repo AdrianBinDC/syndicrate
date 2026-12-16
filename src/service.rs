@@ -829,6 +829,27 @@ impl SyndicrateService {
         let classification_threshold = req.classification_threshold.unwrap_or(0.35);
         let multi_label = req.multi_label;
 
+        if categories.len() > 32 {
+            return Err(SyndicrateError::InvalidInput(
+                "categories must have at most 32 items".into(),
+            ));
+        }
+        if entity_types.len() > 16 {
+            return Err(SyndicrateError::InvalidInput(
+                "entity_types must have at most 16 items".into(),
+            ));
+        }
+        if !(threshold > 0.0 && threshold <= 1.0) {
+            return Err(SyndicrateError::InvalidInput(
+                "threshold must be in (0.0, 1.0]".into(),
+            ));
+        }
+        if !(0.0..=1.0).contains(&classification_threshold) {
+            return Err(SyndicrateError::InvalidInput(
+                "classification_threshold must be in [0.0, 1.0]".into(),
+            ));
+        }
+
         // Fetch digest items (refreshes stale feeds).
         let digest = self
             .get_digest_filtered(
@@ -889,10 +910,12 @@ impl SyndicrateService {
             .run_store(move |store| store.get_item_analyses(&item_ids, &schema_hash_for_lookup))
             .await?;
 
-        // Partition into cache hits and misses.
-        let mut grouped_items: Vec<GroupedDigestItem> = Vec::with_capacity(digest.items.len());
+        // Partition into cache hits and misses, preserving original digest index.
+        let mut grouped_items: Vec<(usize, GroupedDigestItem)> =
+            Vec::with_capacity(digest.items.len());
         let mut miss_indices: Vec<usize> = Vec::new();
         let mut cache_hit_count = 0usize;
+        let mut cached_model: Option<String> = None;
 
         for (idx, digest_item) in digest.items.iter().enumerate() {
             let content_hash = &content_hashes[idx];
@@ -902,14 +925,20 @@ impl SyndicrateService {
                     if let Ok(analysis) =
                         serde_json::from_str::<ner::ItemAnalysis>(&cached_analysis.payload_json)
                     {
-                        grouped_items.push(GroupedDigestItem {
-                            feed_id: digest_item.feed_id,
-                            feed_title: digest_item.feed_title.clone(),
-                            feed_tags: digest_item.feed_tags.clone(),
-                            item: digest_item.item.clone(),
-                            categories: analysis.categories,
-                            entities: analysis.entities,
-                        });
+                        if cached_model.is_none() && !cached_analysis.model.is_empty() {
+                            cached_model = Some(cached_analysis.model.clone());
+                        }
+                        grouped_items.push((
+                            idx,
+                            GroupedDigestItem {
+                                feed_id: digest_item.feed_id,
+                                feed_title: digest_item.feed_title.clone(),
+                                feed_tags: digest_item.feed_tags.clone(),
+                                item: digest_item.item.clone(),
+                                categories: analysis.categories,
+                                entities: analysis.entities,
+                            },
+                        ));
                         cache_hit_count += 1;
                         continue;
                     }
@@ -919,7 +948,7 @@ impl SyndicrateService {
         }
 
         // Call sidecar for cache misses.
-        let mut model = String::new();
+        let model: String;
         let mut items_analyzed = 0usize;
 
         if !miss_indices.is_empty() {
@@ -939,8 +968,34 @@ impl SyndicrateService {
             };
 
             let start = Instant::now();
-            let analyze_resp = enricher.analyze(&analyze_req).await?;
+            let analyze_resp = match enricher.analyze(&analyze_req).await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let elapsed_ms = start.elapsed().as_millis() as u64;
+                    self.telemetry.record_ner_batch(
+                        miss_indices.len() as u64,
+                        cache_hit_count as u64,
+                        elapsed_ms,
+                        true,
+                    );
+                    return Err(err);
+                }
+            };
             let elapsed_ms = start.elapsed().as_millis() as u64;
+            if analyze_resp.results.len() != miss_indices.len() {
+                self.telemetry.record_ner_batch(
+                    miss_indices.len() as u64,
+                    cache_hit_count as u64,
+                    elapsed_ms,
+                    true,
+                );
+                return Err(SyndicrateError::ProviderUnavailable(format!(
+                    "NER sidecar returned {} results for {} texts",
+                    analyze_resp.results.len(),
+                    miss_indices.len()
+                )));
+            }
+
             model = analyze_resp.model.clone();
             items_analyzed = analyze_resp.results.len();
 
@@ -952,30 +1007,31 @@ impl SyndicrateService {
             );
 
             // Build grouped items from sidecar results and persist to cache.
-            let mut cache_entries: Vec<(i64, String, String)> = Vec::new();
-            for (result_idx, &item_idx) in miss_indices.iter().enumerate() {
+            let mut cache_entries: Vec<(i64, String, String)> =
+                Vec::with_capacity(miss_indices.len());
+            for (result_idx, (&item_idx, analysis)) in
+                miss_indices.iter().zip(analyze_resp.results).enumerate()
+            {
                 let digest_item = &digest.items[item_idx];
-                let analysis = analyze_resp
-                    .results
-                    .get(result_idx)
-                    .cloned()
-                    .unwrap_or_default();
                 let payload_json = serde_json::to_string(&analysis).unwrap_or_default();
 
                 cache_entries.push((
                     digest_item.item.id,
                     miss_content_hashes[result_idx].clone(),
-                    payload_json.clone(),
+                    payload_json,
                 ));
 
-                grouped_items.push(GroupedDigestItem {
-                    feed_id: digest_item.feed_id,
-                    feed_title: digest_item.feed_title.clone(),
-                    feed_tags: digest_item.feed_tags.clone(),
-                    item: digest_item.item.clone(),
-                    categories: analysis.categories,
-                    entities: analysis.entities,
-                });
+                grouped_items.push((
+                    item_idx,
+                    GroupedDigestItem {
+                        feed_id: digest_item.feed_id,
+                        feed_title: digest_item.feed_title.clone(),
+                        feed_tags: digest_item.feed_tags.clone(),
+                        item: digest_item.item.clone(),
+                        categories: analysis.categories,
+                        entities: analysis.entities,
+                    },
+                ));
             }
 
             // Persist misses to cache.
@@ -987,14 +1043,16 @@ impl SyndicrateService {
             })
             .await?;
         } else {
-            // All hits: record telemetry with zero analyzed items.
+            // All hits: preserve cached model name and record telemetry with zero analyzed items.
+            model = cached_model.unwrap_or_default();
             self.telemetry
                 .record_ner_batch(0, cache_hit_count as u64, 0, false);
         }
 
-        // Sort grouped_items by item.id for deterministic grouping.
-        let mut final_grouped = grouped_items;
-        final_grouped.sort_by_key(|g| g.item.id);
+        // Preserve original chronological digest order deterministically.
+        grouped_items.sort_by_key(|(idx, _)| *idx);
+        let final_grouped: Vec<GroupedDigestItem> =
+            grouped_items.into_iter().map(|(_, item)| item).collect();
 
         // Group by categories or entities.
         let groups = if !categories.is_empty() {

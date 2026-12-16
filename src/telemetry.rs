@@ -192,12 +192,14 @@ impl Telemetry {
         duration_ms: u64,
         is_error: bool,
     ) {
-        self.ner_batches.fetch_add(1, Ordering::Relaxed);
+        if items_analyzed > 0 || is_error {
+            self.ner_batches.fetch_add(1, Ordering::Relaxed);
+            self.ner_total_batch_ms
+                .fetch_add(duration_ms, Ordering::Relaxed);
+        }
         self.ner_items_analyzed
             .fetch_add(items_analyzed, Ordering::Relaxed);
         self.ner_cache_hits.fetch_add(cache_hits, Ordering::Relaxed);
-        self.ner_total_batch_ms
-            .fetch_add(duration_ms, Ordering::Relaxed);
         if is_error {
             self.ner_errors.fetch_add(1, Ordering::Relaxed);
         }
@@ -461,5 +463,21 @@ mod tests {
         assert_eq!(snap.ner.cache_hits, 0);
         assert_eq!(snap.ner.errors, 0);
         assert_eq!(snap.ner.avg_batch_ms, 0);
+    }
+
+    #[test]
+    fn ner_cache_only_hits_do_not_dilute_avg_batch_ms() {
+        let t = Telemetry::new(false);
+        t.set_ner_enabled(true);
+        t.record_ner_batch(10, 0, 200, false);
+        t.record_ner_batch(0, 10, 0, false);
+        t.record_ner_batch(0, 10, 0, false);
+        t.record_ner_batch(0, 10, 0, false);
+
+        let snap = t.snapshot(None);
+        assert_eq!(snap.ner.batches, 1);
+        assert_eq!(snap.ner.items_analyzed, 10);
+        assert_eq!(snap.ner.cache_hits, 30);
+        assert_eq!(snap.ner.avg_batch_ms, 200);
     }
 }

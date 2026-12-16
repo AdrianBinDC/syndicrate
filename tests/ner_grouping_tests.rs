@@ -28,7 +28,7 @@ const RSS_FEED: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
       <title>NVIDIA unveils GB10 superchip</title>
       <link>https://test.example.com/1</link>
       <pubDate>Tue, 09 Dec 2026 10:00:00 GMT</pubDate>
-      <description><![CDATA[NVIDIA announced the GB10 at its annual conference.]]></description>
+      <description><![CDATA[NVIDIA announced the GB10 Blackwell desktop AI superchip at its annual developer conference with unified memory architecture.]]></description>
     </item>
     <item>
       <guid>ner-002</guid>
@@ -236,8 +236,14 @@ async fn changing_categories_triggers_new_schema_hash_without_clobbering_cache()
             "device": "cpu",
             "duration_ms": 10,
             "results": [
-                {"categories": [{"label": "AI", "confidence": 0.9}], "entities": []},
-                {"categories": [{"label": "AI", "confidence": 0.8}], "entities": []},
+                {
+                    "categories": [{"label": "AI", "confidence": 0.9}],
+                    "entities": [{"text": "NVIDIA", "label": "organization", "confidence": 0.95}]
+                },
+                {
+                    "categories": [{"label": "AI", "confidence": 0.8}],
+                    "entities": [{"text": "NVIDIA", "label": "organization", "confidence": 0.90}]
+                },
                 {"categories": [], "entities": []}
             ]
         })))
@@ -537,8 +543,14 @@ async fn duplex_mcp_group_digest_verifies_output_schema_and_telemetry() {
             "device": "cpu",
             "duration_ms": 10,
             "results": [
-                {"categories": [{"label": "AI", "confidence": 0.9}], "entities": []},
-                {"categories": [{"label": "AI", "confidence": 0.8}], "entities": []},
+                {
+                    "categories": [{"label": "AI", "confidence": 0.9}],
+                    "entities": [{"text": "NVIDIA", "label": "organization", "confidence": 0.95}]
+                },
+                {
+                    "categories": [{"label": "AI", "confidence": 0.8}],
+                    "entities": [{"text": "NVIDIA", "label": "organization", "confidence": 0.90}]
+                },
                 {"categories": [], "entities": []}
             ]
         })))
@@ -546,27 +558,17 @@ async fn duplex_mcp_group_digest_verifies_output_schema_and_telemetry() {
         .mount(&ner_server)
         .await;
 
-    // Use a clock that's after the feed items (Dec 9, 2026 12:00:00 GMT = 1796817600).
-    let clock = Arc::new(AtomicI64::new(1_796_900_000)); // Dec 11, 2026, well within 24h of Dec 9 items.
+    // Use a clock after the feed items (Dec 9, 2026 12:00:00 GMT = 1796817600).
+    let clock = Arc::new(AtomicI64::new(1_796_900_000));
     let (service, telemetry) =
         build_test_service("http://127.0.0.1:1".to_string(), Arc::clone(&clock));
+    telemetry.set_ner_enabled(true);
 
     let enricher = HttpGlinerEnricher::new(ner_server.uri(), None, 5).unwrap();
     let service = service.with_enricher(Arc::new(enricher));
 
     let feed_url = format!("{}/feed.xml", feed_server.uri());
     seed_feed(&service, &feed_url).await;
-
-    // Check that items were actually fetched.
-    let digest_check = service
-        .get_digest_filtered(None, None, None, None, 10, 0, false, false, None)
-        .await
-        .unwrap();
-    eprintln!(
-        "Digest check: total={}, items={}",
-        digest_check.total,
-        digest_check.items.len()
-    );
 
     // Set up duplex MCP client.
     let server = SyndicrateServer::new(service);
@@ -577,67 +579,386 @@ async fn duplex_mcp_group_digest_verifies_output_schema_and_telemetry() {
     });
     let client = ().serve(client_io).await.unwrap();
 
-    // Call group_digest via MCP.
-    let args = json!({
+    // Verify group_digest exposes an object-rooted outputSchema in tools/list.
+    let tools = client.list_all_tools().await.unwrap();
+    let group_tool = tools
+        .iter()
+        .find(|t| t.name == "group_digest")
+        .expect("group_digest must be registered");
+    let schema = group_tool
+        .output_schema
+        .as_ref()
+        .expect("group_digest must expose outputSchema");
+    assert_eq!(schema.get("type"), Some(&json!("object")));
+
+    // Call 1 (cold cache): verify summary_max_chars truncation & structuredContent.
+    let args1 = json!({
         "categories": ["AI"],
-        "include_summary": false,
-        "summary_max_chars": 100,
-        "since": "7d"  // Use a wider window to ensure items are found.
+        "include_summary": true,
+        "summary_max_chars": 40,
+        "since": "2026-12-01"
     })
     .as_object()
     .cloned()
     .unwrap();
-    let call_result = client
-        .call_tool(CallToolRequestParams::new("group_digest").with_arguments(args))
+    let call_result1 = client
+        .call_tool(CallToolRequestParams::new("group_digest").with_arguments(args1))
         .await
         .unwrap();
+    assert_ne!(call_result1.is_error, Some(true));
+    assert!(call_result1.structured_content.is_some());
 
-    // Verify the response has the expected structure.
-    eprintln!("call_result.is_error: {:?}", call_result.is_error);
-    let content = call_result.content.first().unwrap();
-    let text = content.as_text().unwrap().text.as_str();
-    eprintln!("response text: {text}");
-    let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+    let text1 = call_result1
+        .content
+        .first()
+        .unwrap()
+        .as_text()
+        .unwrap()
+        .text
+        .as_str();
+    let parsed1: serde_json::Value = serde_json::from_str(text1).unwrap();
+    assert_eq!(parsed1["grouping_mode"], "category");
+    assert_eq!(parsed1["model"], "m");
+    assert_eq!(parsed1["items_analyzed"], 3);
+    assert_eq!(parsed1["analysis_cache_hits"], 0);
+    let groups1 = parsed1["groups"].as_array().unwrap();
+    assert!(!groups1.is_empty());
 
-    // Verify output schema fields.
-    assert!(parsed.get("grouping_mode").is_some());
-    assert!(parsed.get("model").is_some());
-    assert!(parsed.get("groups").is_some());
-    assert!(parsed.get("items_analyzed").is_some());
-    assert!(parsed.get("analysis_cache_hits").is_some());
+    let mut found_truncated = false;
+    for group in groups1 {
+        for item in group["items"].as_array().unwrap() {
+            if let Some(summary) = item["item"]["summary"].as_str() {
+                assert!(summary.chars().count() <= 40);
+                if summary.ends_with('…') {
+                    found_truncated = true;
+                }
+            }
+        }
+    }
+    assert!(
+        found_truncated,
+        "expected long summary to be truncated to <= 40 chars"
+    );
 
-    // Verify include_summary=false stripped summaries.
-    let groups = parsed["groups"].as_array().unwrap();
-    for group in groups {
-        let items = group["items"].as_array().unwrap();
-        for item in items {
+    // Call 2 (warm cache): include_summary=false and include_item_entities=false strip
+    // summaries and per-item entity arrays while keeping group top_entities and model.
+    let args2 = json!({
+        "categories": ["AI"],
+        "include_summary": false,
+        "include_item_entities": false,
+        "since": "2026-12-01"
+    })
+    .as_object()
+    .cloned()
+    .unwrap();
+    let call_result2 = client
+        .call_tool(CallToolRequestParams::new("group_digest").with_arguments(args2))
+        .await
+        .unwrap();
+    assert_ne!(call_result2.is_error, Some(true));
+    let text2 = call_result2
+        .content
+        .first()
+        .unwrap()
+        .as_text()
+        .unwrap()
+        .text
+        .as_str();
+    let parsed2: serde_json::Value = serde_json::from_str(text2).unwrap();
+    assert_eq!(parsed2["model"], "m");
+    assert_eq!(parsed2["items_analyzed"], 0);
+    assert_eq!(parsed2["analysis_cache_hits"], 3);
+    let groups2 = parsed2["groups"].as_array().unwrap();
+    assert!(!groups2.is_empty());
+    let ai_group2 = groups2.iter().find(|g| g["label"] == "AI").unwrap();
+    assert_eq!(ai_group2["top_entities"][0]["text"], "NVIDIA");
+    assert_eq!(ai_group2["top_entities"][0]["count"], 2);
+    for group in groups2 {
+        for item in group["items"].as_array().unwrap() {
             assert!(
                 item["item"]["summary"].is_null(),
                 "summary should be null when include_summary=false"
             );
+            assert!(
+                item.get("entities").is_none(),
+                "per-item entities should be omitted when include_item_entities=false"
+            );
         }
     }
 
-    // Verify zero-PII ner counters in telemetry (check directly, not via MCP).
-    let snapshot = telemetry.snapshot(None);
-    let ner = &snapshot.ner;
-    eprintln!(
-        "NER telemetry: enabled={}, batches={}, items_analyzed={}, cache_hits={}, errors={}",
-        ner.enabled, ner.batches, ner.items_analyzed, ner.cache_hits, ner.errors
-    );
-    assert!(!ner.enabled); // Not enabled via telemetry in this test.
-    assert!(
-        ner.batches >= 1,
-        "expected batches >= 1, got {}",
-        ner.batches
-    );
-    assert!(
-        ner.items_analyzed >= 1,
-        "expected items_analyzed >= 1, got {}",
-        ner.items_analyzed
-    );
-    assert_eq!(ner.errors, 0);
+    // Call 3: verify zero-PII ner counters via MCP get_stats.
+    let stats_result = client
+        .call_tool(CallToolRequestParams::new("get_stats"))
+        .await
+        .unwrap();
+    assert_ne!(stats_result.is_error, Some(true));
+    let stats_text = stats_result
+        .content
+        .first()
+        .unwrap()
+        .as_text()
+        .unwrap()
+        .text
+        .as_str();
+    let stats: serde_json::Value = serde_json::from_str(stats_text).unwrap();
+    assert_eq!(stats["ner"]["enabled"], true);
+    // Only the 1 cold sidecar call counts toward batches (warm cache hit does not dilute avg_batch_ms).
+    assert_eq!(stats["ner"]["batches"], 1);
+    assert_eq!(stats["ner"]["items_analyzed"], 3);
+    assert_eq!(stats["ner"]["cache_hits"], 3);
+    assert_eq!(stats["ner"]["errors"], 0);
+    assert_eq!(stats["store"]["cached_analyses"], 3);
+    assert!(!stats_text.contains("NVIDIA"));
+    assert!(!stats_text.contains("GB10"));
 
     let _ = client.cancel().await;
     let _ = server_handle.await;
+}
+
+#[tokio::test]
+async fn sidecar_error_increments_ner_error_telemetry() {
+    let ner_server = MockServer::start().await;
+    let feed_server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/feed.xml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(RSS_FEED))
+        .mount(&feed_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/analyze"))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(1)
+        .mount(&ner_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(1_796_700_000));
+    let (service, telemetry) =
+        build_test_service("http://127.0.0.1:1".to_string(), Arc::clone(&clock));
+    let enricher = HttpGlinerEnricher::new(ner_server.uri(), None, 5).unwrap();
+    let service = service.with_enricher(Arc::new(enricher));
+
+    let feed_url = format!("{}/feed.xml", feed_server.uri());
+    seed_feed(&service, &feed_url).await;
+
+    let req = syndicrate::service::GroupDigestRequest {
+        tag: None,
+        feed_type: None,
+        since: None,
+        until: None,
+        limit: 50,
+        offset: 0,
+        categories: Some(vec!["AI".to_string()]),
+        multi_label: false,
+        entity_types: None,
+        threshold: None,
+        classification_threshold: None,
+        refresh_stale: false,
+        background_refresh: false,
+    };
+
+    let err = service.group_digest(req).await.unwrap_err();
+    assert!(matches!(
+        err,
+        syndicrate::error::SyndicrateError::ProviderUnavailable(_)
+    ));
+
+    let snap = telemetry.snapshot(None);
+    assert_eq!(snap.ner.batches, 1);
+    assert_eq!(snap.ner.errors, 1);
+    assert_eq!(snap.ner.items_analyzed, 3);
+}
+
+#[tokio::test]
+async fn invalid_inputs_rejected_locally_without_calling_sidecar() {
+    let ner_server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/analyze"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&ner_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(1_796_700_000));
+    let (service, _tel) = build_test_service("http://127.0.0.1:1".to_string(), Arc::clone(&clock));
+    let enricher = HttpGlinerEnricher::new(ner_server.uri(), None, 5).unwrap();
+    let service = service.with_enricher(Arc::new(enricher));
+
+    let base_req = || syndicrate::service::GroupDigestRequest {
+        tag: None,
+        feed_type: None,
+        since: None,
+        until: None,
+        limit: 50,
+        offset: 0,
+        categories: Some(vec!["AI".to_string()]),
+        multi_label: false,
+        entity_types: None,
+        threshold: None,
+        classification_threshold: None,
+        refresh_stale: false,
+        background_refresh: false,
+    };
+
+    let mut bad_threshold = base_req();
+    bad_threshold.threshold = Some(0.0);
+    assert!(matches!(
+        service.group_digest(bad_threshold).await.unwrap_err(),
+        syndicrate::error::SyndicrateError::InvalidInput(_)
+    ));
+
+    let mut bad_cls_threshold = base_req();
+    bad_cls_threshold.classification_threshold = Some(1.5);
+    assert!(matches!(
+        service.group_digest(bad_cls_threshold).await.unwrap_err(),
+        syndicrate::error::SyndicrateError::InvalidInput(_)
+    ));
+
+    let mut too_many_cats = base_req();
+    too_many_cats.categories = Some((0..33).map(|i| format!("Cat{i}")).collect());
+    assert!(matches!(
+        service.group_digest(too_many_cats).await.unwrap_err(),
+        syndicrate::error::SyndicrateError::InvalidInput(_)
+    ));
+
+    let mut too_many_entities = base_req();
+    too_many_entities.entity_types = Some((0..17).map(|i| format!("ent{i}")).collect());
+    assert!(matches!(
+        service.group_digest(too_many_entities).await.unwrap_err(),
+        syndicrate::error::SyndicrateError::InvalidInput(_)
+    ));
+}
+
+#[tokio::test]
+async fn mismatched_sidecar_result_length_errors_and_does_not_cache() {
+    let ner_server = MockServer::start().await;
+    let feed_server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/feed.xml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(RSS_FEED))
+        .mount(&feed_server)
+        .await;
+
+    // Return 1 result for 3 items -> violates Section 1.1 invariant.
+    Mock::given(method("POST"))
+        .and(path("/v1/analyze"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "m",
+            "device": "cpu",
+            "duration_ms": 5,
+            "results": [{"categories": [], "entities": []}]
+        })))
+        .expect(1)
+        .mount(&ner_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(1_796_700_000));
+    let (service, telemetry) =
+        build_test_service("http://127.0.0.1:1".to_string(), Arc::clone(&clock));
+    let enricher = HttpGlinerEnricher::new(ner_server.uri(), None, 5).unwrap();
+    let service = service.with_enricher(Arc::new(enricher));
+
+    let feed_url = format!("{}/feed.xml", feed_server.uri());
+    seed_feed(&service, &feed_url).await;
+
+    let req = syndicrate::service::GroupDigestRequest {
+        tag: None,
+        feed_type: None,
+        since: None,
+        until: None,
+        limit: 50,
+        offset: 0,
+        categories: Some(vec!["AI".to_string()]),
+        multi_label: false,
+        entity_types: None,
+        threshold: None,
+        classification_threshold: None,
+        refresh_stale: false,
+        background_refresh: false,
+    };
+
+    let err = service.group_digest(req).await.unwrap_err();
+    assert!(matches!(
+        err,
+        syndicrate::error::SyndicrateError::ProviderUnavailable(_)
+    ));
+    assert_eq!(telemetry.snapshot(None).ner.errors, 1);
+    assert_eq!(
+        service
+            .stats()
+            .await
+            .unwrap()
+            .store
+            .unwrap()
+            .cached_analyses,
+        0
+    );
+}
+
+#[tokio::test]
+async fn group_digest_preserves_newest_first_order_and_model_on_cache_hit() {
+    let ner_server = MockServer::start().await;
+    let feed_server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/feed.xml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(RSS_FEED))
+        .mount(&feed_server)
+        .await;
+
+    // Digest returns items newest-first: ner-003 (12:00), ner-002 (11:00), ner-001 (10:00).
+    Mock::given(method("POST"))
+        .and(path("/v1/analyze"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "fastino/gliner2.5-multi-v1",
+            "device": "cpu",
+            "duration_ms": 10,
+            "results": [
+                {"categories": [], "entities": []},
+                {"categories": [{"label": "AI", "confidence": 0.9}], "entities": []},
+                {"categories": [{"label": "AI", "confidence": 0.9}], "entities": []}
+            ]
+        })))
+        .expect(1)
+        .mount(&ner_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(1_796_700_000));
+    let (service, _tel) = build_test_service("http://127.0.0.1:1".to_string(), Arc::clone(&clock));
+    let enricher = HttpGlinerEnricher::new(ner_server.uri(), None, 5).unwrap();
+    let service = service.with_enricher(Arc::new(enricher));
+
+    let feed_url = format!("{}/feed.xml", feed_server.uri());
+    seed_feed(&service, &feed_url).await;
+
+    let make_req = || syndicrate::service::GroupDigestRequest {
+        tag: None,
+        feed_type: None,
+        since: None,
+        until: None,
+        limit: 50,
+        offset: 0,
+        categories: Some(vec!["AI".to_string()]),
+        multi_label: false,
+        entity_types: None,
+        threshold: None,
+        classification_threshold: None,
+        refresh_stale: false,
+        background_refresh: false,
+    };
+
+    let resp1 = service.group_digest(make_req()).await.unwrap();
+    let ai1 = resp1.groups.iter().find(|g| g.label == "AI").unwrap();
+    assert_eq!(ai1.items[0].item.guid, "ner-002");
+    assert_eq!(ai1.items[1].item.guid, "ner-001");
+
+    // Second call (100% cache hit) must preserve newest-first order and model name.
+    let resp2 = service.group_digest(make_req()).await.unwrap();
+    assert_eq!(resp2.model, "fastino/gliner2.5-multi-v1");
+    assert_eq!(resp2.analysis_cache_hits, 3);
+    let ai2 = resp2.groups.iter().find(|g| g.label == "AI").unwrap();
+    assert_eq!(ai2.items[0].item.guid, "ner-002");
+    assert_eq!(ai2.items[1].item.guid, "ner-001");
 }

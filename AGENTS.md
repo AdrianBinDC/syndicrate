@@ -59,6 +59,9 @@ All settings are loaded from environment variables (and `.env` via `dotenvy`; ex
 | `SYNDICRATE_NER_TOKEN_FILE` | *(unset)* | Optional path to a file containing the sidecar bearer token (takes precedence over `SYNDICRATE_NER_TOKEN`) |
 | `SYNDICRATE_NER_TIMEOUT_SECS` | `30` | Outbound request timeout for NER sidecar calls in seconds (min `1`) |
 | `SYNDICRATE_NER_MODEL_VARIANT` | `multi` | *(sidecar)* GLiNER2.5 model variant: `multi`, `base`, or `small` |
+| `SYNDICRATE_NER_BATCH_SIZE` | `16` (`32` GPU) | *(sidecar)* Micro-batch size for GLiNER2.5 inference |
+| `SYNDICRATE_NER_MAX_WORDS` | `256` | *(sidecar)* Maximum words per text sent to the model |
+| `SYNDICRATE_NER_MAX_QUEUED` | `8` | *(sidecar)* Maximum queued requests before `429 Too Many Requests` |
 | `SYNDICRATE_CUDA_COMPUTE_CAP` | `121` | *(sidecar build)* CUDA compute capability passed to `sidecar/Dockerfile.cuda` (default `121` = DGX Spark GB10) |
 | `SYNDICRATE_SKILLS_DIR` | *(unset / built-in embedded)* | Optional directory path to load MCP skills (`io.modelcontextprotocol/skills`) from disk instead of the compile-time embedded defaults (`/usr/share/syndicrate/skills` in Docker) |
 

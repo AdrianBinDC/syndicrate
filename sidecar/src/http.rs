@@ -133,8 +133,7 @@ async fn analyze_handler(State(state): State<Arc<AppState>>, request: Request) -
             error!(error = %err, "failed to read request body");
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
-                [(CONTENT_TYPE, "application/json")],
-                r#"{"error":"failed to read request body"}"#,
+                Json(serde_json::json!({ "error": "failed to read request body" })),
             )
                 .into_response();
         }
@@ -145,11 +144,7 @@ async fn analyze_handler(State(state): State<Arc<AppState>>, request: Request) -
         Err(err) => {
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
-                [(CONTENT_TYPE, "application/json")],
-                format!(
-                    r#"{{"error":"invalid request: {}"}}"#,
-                    escape_json_string(&err.to_string())
-                ),
+                Json(serde_json::json!({ "error": format!("invalid request: {err}") })),
             )
                 .into_response();
         }
@@ -159,8 +154,7 @@ async fn analyze_handler(State(state): State<Arc<AppState>>, request: Request) -
     if let Err(msg) = validate_request(&req) {
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
-            [(CONTENT_TYPE, "application/json")],
-            format!(r#"{{"error":"{}"}}"#, escape_json_string(msg)),
+            Json(serde_json::json!({ "error": msg })),
         )
             .into_response();
     }
@@ -244,17 +238,13 @@ fn validate_request(req: &AnalyzeRequest) -> Result<(), &'static str> {
     if req.entity_types.len() > 16 {
         return Err("entity_types must have at most 16 items");
     }
-    if req.threshold <= 0.0 || req.threshold > 1.0 {
+    if !(req.threshold > 0.0 && req.threshold <= 1.0) {
         return Err("threshold must be in (0.0, 1.0]");
     }
-    if req.classification_threshold < 0.0 || req.classification_threshold > 1.0 {
+    if !(0.0..=1.0).contains(&req.classification_threshold) {
         return Err("classification_threshold must be in [0.0, 1.0]");
     }
     Ok(())
-}
-
-fn escape_json_string(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 async fn bearer_auth_middleware(

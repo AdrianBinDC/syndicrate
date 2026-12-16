@@ -85,7 +85,7 @@ Two grouping modes:
 
 The response contains `groups[]`, each with `label`, `grouping_basis` (`"category"` or `"entity"`), `item_count`, aggregated `top_entities`, and the grouped `items`. Analyses are cached in SQLite by schema + content hash, so repeated calls over unchanged content are fast (`analysis_cache_hits` in the response).
 
-For compact synthesis, set `include_summary: false`: groups then carry headline/link/timestamp metadata only — the cheapest way to get a story-level overview before drilling into individual groups.
+For compact synthesis on large digests (`limit: 50..200`), set `include_summary: false` and `include_item_entities: false`: groups then carry headline/link/timestamp metadata plus group-level `top_entities` without per-item entity arrays — the cheapest way to get a story-level overview before drilling into individual groups.
 
 ### Category Digest (compact)
 
@@ -94,6 +94,7 @@ For compact synthesis, set `include_summary: false`: groups then carry headline/
   "since": "24h",
   "categories": ["AI & Hardware", "Security", "Markets"],
   "include_summary": false,
+  "include_item_entities": false,
   "include_content": false
 }
 ```

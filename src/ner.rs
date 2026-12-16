@@ -152,7 +152,10 @@ impl HttpGlinerEnricher {
             None => builder,
         };
         let resp = builder.send().await.map_err(|e| {
-            SyndicrateError::ProviderUnavailable(format!("NER sidecar request failed: {e}"))
+            SyndicrateError::ProviderUnavailable(format!(
+                "NER sidecar request failed: {}",
+                e.without_url()
+            ))
         })?;
         if !resp.status().is_success() {
             return Err(SyndicrateError::ProviderUnavailable(format!(
@@ -492,15 +495,19 @@ pub fn group_by_entities(items: Vec<GroupedDigestItem>) -> Vec<DigestGroup> {
     for key in &sorted_keys {
         let cluster_items = &clusters[key];
         let display_name = display.get(key).cloned().unwrap_or_else(|| key.clone());
-        let cluster_set: HashSet<usize> = cluster_items.iter().copied().collect();
+        let Some(candidate_entity_set) = entity_sets.get(key) else {
+            continue;
+        };
 
         let mut merged = false;
         for (accepted_key, label_parts, accepted_items) in &mut accepted {
-            let Some(entity_set) = entity_sets.get(accepted_key) else {
+            let Some(accepted_entity_set) = entity_sets.get(accepted_key) else {
                 continue;
             };
-            let intersection = cluster_set.intersection(entity_set).count();
-            let union = cluster_set.union(entity_set).count();
+            let intersection = candidate_entity_set
+                .intersection(accepted_entity_set)
+                .count();
+            let union = candidate_entity_set.union(accepted_entity_set).count();
             let jaccard = if union == 0 {
                 0.0
             } else {
@@ -509,7 +516,7 @@ pub fn group_by_entities(items: Vec<GroupedDigestItem>) -> Vec<DigestGroup> {
 
             if jaccard >= 0.6 {
                 accepted_items.extend(cluster_items.iter().copied());
-                if label_parts.len() < 3 {
+                if label_parts.len() < 3 && !label_parts.contains(&display_name) {
                     label_parts.push(display_name.clone());
                 }
                 merged = true;
@@ -522,10 +529,15 @@ pub fn group_by_entities(items: Vec<GroupedDigestItem>) -> Vec<DigestGroup> {
         }
     }
 
-    // Step 10: build groups.
+    // Step 10: build groups, folding any post-merge singleton clusters into "Other".
     let mut groups: Vec<DigestGroup> = Vec::new();
 
-    for (_anchor_key, label_parts, item_indices) in &accepted {
+    for (_anchor_key, label_parts, mut item_indices) in accepted {
+        if item_indices.len() < 2 {
+            other_items.extend(item_indices);
+            continue;
+        }
+        item_indices.sort_unstable();
         let bucket: Vec<GroupedDigestItem> =
             item_indices.iter().map(|&i| items[i].clone()).collect();
         groups.push(DigestGroup {
@@ -538,6 +550,7 @@ pub fn group_by_entities(items: Vec<GroupedDigestItem>) -> Vec<DigestGroup> {
     }
 
     if !other_items.is_empty() {
+        other_items.sort_unstable();
         let bucket: Vec<GroupedDigestItem> =
             other_items.iter().map(|&i| items[i].clone()).collect();
         groups.push(DigestGroup {
@@ -979,6 +992,74 @@ mod tests {
             !labels.contains(&"common"),
             "ubiquitous 'common' must not be an anchor"
         );
+    }
+
+    #[test]
+    fn group_by_entities_merges_cooccurring_anchors_via_jaccard() {
+        let items = vec![
+            make_grouped_item(
+                1,
+                "NVIDIA unveils GB10",
+                &[],
+                &[("NVIDIA", "organization", 0.95), ("GB10", "product", 0.85)],
+            ),
+            make_grouped_item(
+                2,
+                "NVIDIA GB10 benchmarks",
+                &[],
+                &[("NVIDIA", "organization", 0.95), ("GB10", "product", 0.85)],
+            ),
+            make_grouped_item(
+                3,
+                "GB10 thermal review",
+                &[],
+                &[("GB10", "product", 0.95), ("NVIDIA", "organization", 0.60)],
+            ),
+            make_grouped_item(
+                4,
+                "GB10 power draw",
+                &[],
+                &[("GB10", "product", 0.95), ("NVIDIA", "organization", 0.60)],
+            ),
+            make_grouped_item(5, "Rust news", &[], &[("Rust", "technology", 0.9)]),
+        ];
+        let groups = group_by_entities(items);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].item_count, 4);
+        assert!(groups[0].label.contains(" / "));
+        assert!(groups[0].label.contains("NVIDIA"));
+        assert!(groups[0].label.contains("GB10"));
+        assert_eq!(groups[1].label, "Other");
+        assert_eq!(groups[1].item_count, 1);
+    }
+
+    #[test]
+    fn group_by_entities_folds_post_assignment_singleton_into_other() {
+        let items = vec![
+            make_grouped_item(
+                1,
+                "Apple supply chain",
+                &[],
+                &[
+                    ("Apple", "organization", 0.95),
+                    ("Foxconn", "organization", 0.50),
+                ],
+            ),
+            make_grouped_item(2, "Apple earnings", &[], &[("Apple", "organization", 0.95)]),
+            make_grouped_item(
+                3,
+                "Foxconn factory",
+                &[],
+                &[("Foxconn", "organization", 0.95)],
+            ),
+            make_grouped_item(4, "Rust release", &[], &[("Rust", "technology", 0.95)]),
+        ];
+        let groups = group_by_entities(items);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].label, "Apple");
+        assert_eq!(groups[0].item_count, 2);
+        assert_eq!(groups[1].label, "Other");
+        assert_eq!(groups[1].item_count, 2);
     }
 
     #[tokio::test]
