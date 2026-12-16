@@ -1,0 +1,58 @@
+FROM nvidia/cuda:13.0.1-devel-ubuntu24.04 AS build
+
+# nvidia-smi is unavailable during docker build, so candle's kernel build
+# script cannot auto-detect the GPU. Pin the compute capability explicitly
+# (DGX Spark GB10 is sm_121).
+ARG CUDA_COMPUTE_CAP=121
+ENV CUDA_COMPUTE_CAP=${CUDA_COMPUTE_CAP}
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+        build-essential \
+        pkg-config \
+        libssl-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Install the stable Rust toolchain
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup-init.sh \
+    && sh /tmp/rustup-init.sh -y --default-toolchain stable --profile minimal \
+    && rm /tmp/rustup-init.sh
+ENV PATH=/root/.cargo/bin:${PATH}
+
+WORKDIR /src
+
+# Cache dependency compilation separately from source edits
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir -p src \
+    && echo "" > src/lib.rs \
+    && echo "fn main() {}" > src/main.rs \
+    && cargo build --release --locked --features cuda \
+    && rm -rf src
+
+COPY src ./src
+RUN touch src/lib.rs src/main.rs \
+    && cargo build --release --locked --features cuda
+
+FROM nvidia/cuda:13.0.1-runtime-ubuntu24.04
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --system --uid 10001 --create-home --home-dir /home/syndicrate syndicrate \
+    && mkdir -p /models \
+    && chown syndicrate:syndicrate /models
+
+COPY --from=build /src/target/release/syndicrate-ner /usr/local/bin/syndicrate-ner
+
+ENV SYNDICRATE_NER_BIND=0.0.0.0:8090
+ENV SYNDICRATE_NER_CUDA=true
+ENV SYNDICRATE_NER_FP16=true
+ENV XDG_CACHE_HOME=/models
+ENV RUST_LOG=syndicrate_ner=info,warn
+
+VOLUME ["/models"]
+EXPOSE 8090
+USER syndicrate
+
+ENTRYPOINT ["syndicrate-ner"]
