@@ -1,0 +1,39 @@
+[package]
+name = "syndicrate-ner"
+version = "0.1.0-alpha.1"
+edition = "2021"
+rust-version = "1.89"
+license = "MIT"
+description = "GLiNER2.5 NER sidecar service for syndicrate"
+
+[features]
+cuda = ["gliner-rs/cuda", "candle-core/cuda"]
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+dotenvy = "0.15"
+candle-core = { version = "0.11", default-features = false }
+clap = { version = "4", features = ["derive", "env"] }
+gliner-rs = { version = "0.3", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = [
+  "macros",
+  "rt-multi-thread",
+  "net",
+  "signal",
+  "sync",
+  "time",
+] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = [
+  "env-filter",
+  "fmt",
+  "json",
+] }
+
+[dev-dependencies]
+http = "1"
+http-body = "1"
+tower = "0.5"
