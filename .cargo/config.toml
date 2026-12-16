@@ -1,0 +1,7 @@
+# aarch64 Linux: candle-core's gemm-f16 dependency contains inline FP16 assembly that
+# the integrated assembler rejects at -O0 unless the FP16 target feature is enabled
+# (release builds inline the asm into #[target_feature(enable = "fp16")] callers and
+# are unaffected). Enabling the feature lets debug/test builds assemble the kernels;
+# the FP16 kernels themselves remain runtime-gated via is_aarch64_feature_detected!.
+[target.aarch64-unknown-linux-gnu]
+rustflags = ["-C", "target-feature=+fp16"]

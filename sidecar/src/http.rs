@@ -388,15 +388,10 @@ mod tests {
     }
 
     async fn read_body(resp: axum::response::Response) -> Vec<u8> {
-        use http_body::Body;
-        let mut body = resp.into_body();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = body.frame().await.unwrap() {
-            if let Ok(data) = chunk.into_data() {
-                bytes.extend_from_slice(&data);
-            }
-        }
-        bytes
+        let bytes = axum::body::to_bytes(resp.into_body(), 10 * 1024 * 1024)
+            .await
+            .unwrap();
+        bytes.to_vec()
     }
 
     #[tokio::test]

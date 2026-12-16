@@ -2044,7 +2044,6 @@ dependencies = [
  "dotenvy",
  "gliner-rs",
  "http",
- "http-body",
  "serde",
  "serde_json",
  "tokio",

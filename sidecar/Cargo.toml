@@ -35,5 +35,4 @@ tracing-subscriber = { version = "0.3", features = [
 
 [dev-dependencies]
 http = "1"
-http-body = "1"
 tower = "0.5"
