@@ -125,10 +125,7 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
     }))
 }
 
-async fn analyze_handler(
-    State(state): State<Arc<AppState>>,
-    request: Request,
-) -> Response {
+async fn analyze_handler(State(state): State<Arc<AppState>>, request: Request) -> Response {
     // Parse request body.
     let body = match axum::body::to_bytes(request.into_body(), 10 * 1024 * 1024).await {
         Ok(bytes) => bytes,
@@ -149,7 +146,10 @@ async fn analyze_handler(
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 [(CONTENT_TYPE, "application/json")],
-                format!(r#"{{"error":"invalid request: {}"}}"#, escape_json_string(&err.to_string())),
+                format!(
+                    r#"{{"error":"invalid request: {}"}}"#,
+                    escape_json_string(&err.to_string())
+                ),
             )
                 .into_response();
         }
@@ -165,27 +165,7 @@ async fn analyze_handler(
             .into_response();
     }
 
-    // Acquire semaphore permit (queue management).
-    let permit = match state.semaphore.clone().acquire_owned().await {
-        Ok(permit) => permit,
-        Err(err) => {
-            error!(error = %err, "semaphore closed unexpectedly");
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                [(CONTENT_TYPE, "application/json")],
-                r#"{"error":"internal error"}"#,
-            )
-                .into_response();
-        }
-    };
-
-    // Check if we can acquire the permit without blocking (queue full check).
-    // We already acquired above, but we need to check if the queue was full.
-    // Actually, the semaphore acquire_owned() will block until a permit is available.
-    // For queue saturation, we need try_acquire.
-    // Let me redo this logic.
-    drop(permit); // Drop the blocking permit and use try_acquire instead.
-
+    // Acquire semaphore permit without blocking (queue management).
     let _permit = match state.semaphore.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
@@ -335,7 +315,7 @@ mod tests {
     use http::{Request as HttpRequest, StatusCode};
     use tower::ServiceExt;
 
-    use crate::engine::{ExtractedEntity, ScoredCategory};
+    use crate::engine::{ExtractedEntity, ItemAnalysisResult, ModelInfo, ScoredCategory};
 
     struct MockAnalyzer {
         info: ModelInfo,
@@ -346,10 +326,7 @@ mod tests {
             self.info.clone()
         }
 
-        fn analyze_batch(
-            &self,
-            req: &AnalyzeRequest,
-        ) -> anyhow::Result<Vec<ItemAnalysisResult>> {
+        fn analyze_batch(&self, req: &AnalyzeRequest) -> anyhow::Result<Vec<ItemAnalysisResult>> {
             Ok(req
                 .texts
                 .iter()
@@ -378,10 +355,7 @@ mod tests {
             self.info.clone()
         }
 
-        fn analyze_batch(
-            &self,
-            req: &AnalyzeRequest,
-        ) -> anyhow::Result<Vec<ItemAnalysisResult>> {
+        fn analyze_batch(&self, req: &AnalyzeRequest) -> anyhow::Result<Vec<ItemAnalysisResult>> {
             std::thread::sleep(self.delay);
             Ok(req
                 .texts
@@ -506,10 +480,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(
-            resp.headers().get(WWW_AUTHENTICATE).unwrap(),
-            "Bearer"
-        );
+        assert_eq!(resp.headers().get(WWW_AUTHENTICATE).unwrap(), "Bearer");
     }
 
     #[tokio::test]
