@@ -184,7 +184,11 @@ async fn dynamic_single_label_categories_grouping_with_uncategorized_and_cache_h
     assert!(labels.contains(&"Uncategorized"));
 
     // Verify top_entities aggregation for "AI & Hardware" group.
-    let ai_group = resp.groups.iter().find(|g| g.label == "AI & Hardware").unwrap();
+    let ai_group = resp
+        .groups
+        .iter()
+        .find(|g| g.label == "AI & Hardware")
+        .unwrap();
     assert_eq!(ai_group.top_entities.len(), 1);
     assert_eq!(ai_group.top_entities[0].text, "NVIDIA");
     assert_eq!(ai_group.top_entities[0].label, "organization");
