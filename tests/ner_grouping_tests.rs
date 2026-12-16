@@ -962,3 +962,141 @@ async fn group_digest_preserves_newest_first_order_and_model_on_cache_hit() {
     assert_eq!(ai2.items[0].item.guid, "ner-002");
     assert_eq!(ai2.items[1].item.guid, "ner-001");
 }
+
+#[tokio::test]
+async fn duplex_mcp_group_digest_only_categories_and_exclude_uncategorized() {
+    let ner_server = MockServer::start().await;
+    let feed_server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/feed.xml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(RSS_FEED))
+        .mount(&feed_server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/v1/analyze"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "m",
+            "device": "cpu",
+            "duration_ms": 10,
+            "results": [
+                {"categories": [{"label": "Politics", "confidence": 0.9}], "entities": []},
+                {"categories": [{"label": "Tech", "confidence": 0.85}], "entities": []},
+                {"categories": [], "entities": []}
+            ]
+        })))
+        .expect(1)
+        .mount(&ner_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(1_796_900_000));
+    let (service, _tel) = build_test_service("http://127.0.0.1:1".to_string(), Arc::clone(&clock));
+    let enricher = HttpGlinerEnricher::new(ner_server.uri(), None, 5).unwrap();
+    let service = service.with_enricher(Arc::new(enricher));
+
+    let feed_url = format!("{}/feed.xml", feed_server.uri());
+    seed_feed(&service, &feed_url).await;
+
+    let server = SyndicrateServer::new(service);
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server_handle = tokio::spawn(async move {
+        let running = server.serve(server_io).await.unwrap();
+        let _ = running.waiting().await;
+    });
+    let client = ().serve(client_io).await.unwrap();
+
+    // Call 1 (cold): only_categories=["politics"] (case-insensitive) returns only Politics.
+    let args1 = json!({
+        "categories": ["Politics", "Tech"],
+        "only_categories": ["politics"],
+        "since": "2026-12-01"
+    })
+    .as_object()
+    .cloned()
+    .unwrap();
+    let res1 = client
+        .call_tool(CallToolRequestParams::new("group_digest").with_arguments(args1))
+        .await
+        .unwrap();
+    assert_ne!(res1.is_error, Some(true));
+    let parsed1: serde_json::Value = serde_json::from_str(
+        res1.content
+            .first()
+            .unwrap()
+            .as_text()
+            .unwrap()
+            .text
+            .as_str(),
+    )
+    .unwrap();
+    assert_eq!(parsed1["items_analyzed"], 3);
+    let groups1 = parsed1["groups"].as_array().unwrap();
+    assert_eq!(groups1.len(), 1);
+    assert_eq!(groups1[0]["label"], "Politics");
+
+    // Call 2 (warm cache): slice only_categories=["Tech"] without re-calling sidecar.
+    let args2 = json!({
+        "categories": ["Politics", "Tech"],
+        "only_categories": ["Tech"],
+        "since": "2026-12-01"
+    })
+    .as_object()
+    .cloned()
+    .unwrap();
+    let res2 = client
+        .call_tool(CallToolRequestParams::new("group_digest").with_arguments(args2))
+        .await
+        .unwrap();
+    let parsed2: serde_json::Value = serde_json::from_str(
+        res2.content
+            .first()
+            .unwrap()
+            .as_text()
+            .unwrap()
+            .text
+            .as_str(),
+    )
+    .unwrap();
+    assert_eq!(parsed2["items_analyzed"], 0);
+    assert_eq!(parsed2["analysis_cache_hits"], 3);
+    let groups2 = parsed2["groups"].as_array().unwrap();
+    assert_eq!(groups2.len(), 1);
+    assert_eq!(groups2[0]["label"], "Tech");
+
+    // Call 3 (warm cache): include_uncategorized=false drops Uncategorized, keeps Politics & Tech.
+    let args3 = json!({
+        "categories": ["Politics", "Tech"],
+        "include_uncategorized": false,
+        "since": "2026-12-01"
+    })
+    .as_object()
+    .cloned()
+    .unwrap();
+    let res3 = client
+        .call_tool(CallToolRequestParams::new("group_digest").with_arguments(args3))
+        .await
+        .unwrap();
+    let parsed3: serde_json::Value = serde_json::from_str(
+        res3.content
+            .first()
+            .unwrap()
+            .as_text()
+            .unwrap()
+            .text
+            .as_str(),
+    )
+    .unwrap();
+    assert_eq!(parsed3["items_analyzed"], 0);
+    let labels3: Vec<&str> = parsed3["groups"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|g| g["label"].as_str().unwrap())
+        .collect();
+    assert_eq!(labels3.len(), 2);
+    assert!(!labels3.contains(&"Uncategorized"));
+
+    let _ = client.cancel().await;
+    let _ = server_handle.await;
+}

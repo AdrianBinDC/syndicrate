@@ -99,6 +99,29 @@ For compact synthesis on large digests (`limit: 50..200`), set `include_summary:
 }
 ```
 
+### Topic-Filtered Briefing (`only_categories`)
+
+When the user asks for **one specific topic** across many feeds (e.g. *"morning political news"* or *"AI updates"*), **do not** pull 100+ mixed items via `get_digest` and filter them in your context window. Instead, pass **3–6 competing `categories`** to `group_digest` (never a single category alone, which softmaxes to `1.0` on every item) and set `only_categories` to return only the matching bucket(s). The full multi-category analysis stays cached in SQLite, so follow-up topic slices are instant cache hits:
+
+```json
+{
+  "since": "2026-12-16T05:00:00Z",
+  "limit": 200,
+  "categories": [
+    "US Politics & Government",
+    "Foreign Policy & Geopolitics",
+    "Tech & Science",
+    "Business & Markets",
+    "Sports & Culture"
+  ],
+  "only_categories": ["US Politics & Government", "Foreign Policy & Geopolitics"],
+  "include_uncategorized": false,
+  "include_summary": false,
+  "include_item_entities": false,
+  "background_refresh": true
+}
+```
+
 ### Entity-Clustering Digest (omit `categories`)
 
 ```json
