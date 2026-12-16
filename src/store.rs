@@ -115,6 +115,18 @@ CREATE TABLE IF NOT EXISTS search_cache (
 );
 
 CREATE INDEX IF NOT EXISTS idx_search_cache_cached_at ON search_cache(cached_at);
+
+CREATE TABLE IF NOT EXISTS item_analyses (
+    item_id      INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    schema_hash  TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    model        TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    analyzed_at  INTEGER NOT NULL,
+    PRIMARY KEY (item_id, schema_hash)
+);
+
+CREATE INDEX IF NOT EXISTS idx_item_analyses_analyzed_at ON item_analyses(analyzed_at);
 "#;
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
@@ -238,6 +250,17 @@ pub struct StoreCounts {
     pub feeds: u64,
     pub cached_items: u64,
     pub cached_searches: u64,
+    #[serde(default)]
+    pub cached_analyses: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CachedItemAnalysis {
+    pub item_id: i64,
+    pub content_hash: String,
+    pub model: String,
+    pub payload_json: String,
+    pub analyzed_at: i64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -307,7 +330,17 @@ impl Store {
                  VALUES ('delete', old.id, old.title, COALESCE(old.summary, ''), COALESCE(old.content_text, ''), COALESCE(old.author, ''));
                  INSERT INTO items_fts(rowid, title, summary, content_text, author)
                  VALUES (new.id, new.title, COALESCE(new.summary, ''), COALESCE(new.content_text, ''), COALESCE(new.author, ''));
-             END;",
+             END;
+             CREATE TABLE IF NOT EXISTS item_analyses (
+                 item_id      INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+                 schema_hash  TEXT NOT NULL,
+                 content_hash TEXT NOT NULL,
+                 model        TEXT NOT NULL,
+                 payload_json TEXT NOT NULL,
+                 analyzed_at  INTEGER NOT NULL,
+                 PRIMARY KEY (item_id, schema_hash)
+             );
+             CREATE INDEX IF NOT EXISTS idx_item_analyses_analyzed_at ON item_analyses(analyzed_at);",
         )?;
         Ok(())
     }
@@ -1168,6 +1201,100 @@ impl Store {
         Ok(())
     }
 
+    /// Retrieve cached NER analyses for the given item IDs and schema hash.
+    ///
+    /// Queries in chunks of at most 500 IDs to stay well below SQLite's bind
+    /// parameter limit. Returns an empty map when `item_ids` is empty.
+    pub fn get_item_analyses(
+        &self,
+        item_ids: &[i64],
+        schema_hash: &str,
+    ) -> Result<HashMap<i64, CachedItemAnalysis>> {
+        if item_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
+
+        const CHUNK_SIZE: usize = 500;
+        let mut results = HashMap::with_capacity(item_ids.len());
+
+        for chunk in item_ids.chunks(CHUNK_SIZE) {
+            let placeholders: Vec<String> = chunk.iter().map(|_| "?".to_string()).collect();
+            let sql = format!(
+                "SELECT item_id, content_hash, model, payload_json, analyzed_at
+                 FROM item_analyses
+                 WHERE schema_hash = ?1
+                   AND item_id IN ({})",
+                placeholders.join(", ")
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+
+            let mut params_vec: Vec<&dyn rusqlite::ToSql> = vec![&schema_hash];
+            for id in chunk {
+                params_vec.push(id);
+            }
+
+            let rows = stmt.query_map(rusqlite::params_from_iter(params_vec), |r| {
+                Ok(CachedItemAnalysis {
+                    item_id: r.get(0)?,
+                    content_hash: r.get(1)?,
+                    model: r.get(2)?,
+                    payload_json: r.get(3)?,
+                    analyzed_at: r.get(4)?,
+                })
+            })?;
+
+            for analysis in rows {
+                let analysis = analysis?;
+                results.insert(analysis.item_id, analysis);
+            }
+        }
+
+        Ok(results)
+    }
+
+    /// Upsert NER analysis results for multiple items under a single schema hash.
+    ///
+    /// Each entry is `(item_id, content_hash, payload_json)`. Returns the number
+    /// of entries processed.
+    pub fn upsert_item_analyses(
+        &self,
+        schema_hash: &str,
+        model: &str,
+        entries: &[(i64, String, String)],
+        now: i64,
+    ) -> Result<usize> {
+        if entries.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO item_analyses (item_id, schema_hash, content_hash, model, payload_json, analyzed_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(item_id, schema_hash) DO UPDATE SET
+                     content_hash = excluded.content_hash,
+                     model = excluded.model,
+                     payload_json = excluded.payload_json,
+                     analyzed_at = excluded.analyzed_at",
+            )?;
+            for (item_id, content_hash, payload_json) in entries {
+                stmt.execute(params![
+                    item_id,
+                    schema_hash,
+                    content_hash,
+                    model,
+                    payload_json,
+                    now
+                ])?;
+                count += 1;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
     /// Evict items and search cache entries older than `cutoff_ts`.
     pub fn purge_expired(&self, cutoff_ts: i64) -> Result<PurgeSummary> {
         let tx = self.conn.unchecked_transaction()?;
@@ -1175,6 +1302,10 @@ impl Store {
             tx.execute("DELETE FROM items WHERE cached_at < ?1", params![cutoff_ts])?;
         let search_entries_deleted = tx.execute(
             "DELETE FROM search_cache WHERE cached_at < ?1",
+            params![cutoff_ts],
+        )?;
+        tx.execute(
+            "DELETE FROM item_analyses WHERE analyzed_at < ?1",
             params![cutoff_ts],
         )?;
         // If a feed's last fetch is older than the retention cutoff, clear its fetch metadata
@@ -1197,6 +1328,7 @@ impl Store {
         let tx = self.conn.unchecked_transaction()?;
         let items_deleted = tx.execute("DELETE FROM items", [])?;
         let search_entries_deleted = tx.execute("DELETE FROM search_cache", [])?;
+        tx.execute("DELETE FROM item_analyses", [])?;
         tx.execute(
             "UPDATE feeds SET last_fetched_at = NULL, etag = NULL, last_modified = NULL",
             [],
@@ -1218,10 +1350,14 @@ impl Store {
         let cached_searches: i64 =
             self.conn
                 .query_row("SELECT COUNT(*) FROM search_cache", [], |r| r.get(0))?;
+        let cached_analyses: i64 =
+            self.conn
+                .query_row("SELECT COUNT(*) FROM item_analyses", [], |r| r.get(0))?;
         Ok(StoreCounts {
             feeds: feeds as u64,
             cached_items: cached_items as u64,
             cached_searches: cached_searches as u64,
+            cached_analyses: cached_analyses as u64,
         })
     }
 
@@ -2419,5 +2555,378 @@ mod tests {
         assert_eq!(search_total, 2);
         assert_eq!(search_items[0].item.guid, "ep-new");
         assert_eq!(search_items[1].item.guid, "ep-old");
+    }
+
+    #[test]
+    fn item_analyses_insert_and_lookup_by_schema_hash() {
+        let store = Store::open_in_memory().unwrap();
+        let feed = store
+            .create_feed(sample_feed("https://a.example/rss", "Test", &[]), 1000)
+            .unwrap();
+        let items = [NewItem {
+            guid: "g1".into(),
+            title: "Item One".into(),
+            ..Default::default()
+        }];
+        store.upsert_items(feed.id, &items, 1000).unwrap();
+        let item_id = store.list_items(feed.id, 10, 0, None, None).unwrap()[0].id;
+
+        // Insert analysis
+        let count = store
+            .upsert_item_analyses(
+                "schema-abc",
+                "gliner-model-v1",
+                &[(
+                    item_id,
+                    "hash-xyz".to_string(),
+                    "{\"entities\":[]}".to_string(),
+                )],
+                2000,
+            )
+            .unwrap();
+        assert_eq!(count, 1);
+
+        // Lookup by (item_id, schema_hash)
+        let results = store.get_item_analyses(&[item_id], "schema-abc").unwrap();
+        assert_eq!(results.len(), 1);
+        let analysis = &results[&item_id];
+        assert_eq!(analysis.item_id, item_id);
+        assert_eq!(analysis.content_hash, "hash-xyz");
+        assert_eq!(analysis.model, "gliner-model-v1");
+        assert_eq!(analysis.payload_json, "{\"entities\":[]}");
+        assert_eq!(analysis.analyzed_at, 2000);
+
+        // Lookup with wrong schema_hash returns empty
+        let results = store
+            .get_item_analyses(&[item_id], "schema-different")
+            .unwrap();
+        assert!(results.is_empty());
+
+        // Empty item_ids returns empty map
+        let results = store.get_item_analyses(&[], "schema-abc").unwrap();
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn item_analyses_independent_schema_hash_storage() {
+        let store = Store::open_in_memory().unwrap();
+        let feed = store
+            .create_feed(sample_feed("https://a.example/rss", "Test", &[]), 1000)
+            .unwrap();
+        let items = [NewItem {
+            guid: "g1".into(),
+            title: "Item One".into(),
+            ..Default::default()
+        }];
+        store.upsert_items(feed.id, &items, 1000).unwrap();
+        let item_id = store.list_items(feed.id, 10, 0, None, None).unwrap()[0].id;
+
+        // Insert two different schema hashes for the same item
+        store
+            .upsert_item_analyses(
+                "schema-1",
+                "model-a",
+                &[(item_id, "hash-1".to_string(), "{\"a\":1}".to_string())],
+                1000,
+            )
+            .unwrap();
+        store
+            .upsert_item_analyses(
+                "schema-2",
+                "model-b",
+                &[(item_id, "hash-2".to_string(), "{\"b\":2}".to_string())],
+                1500,
+            )
+            .unwrap();
+
+        // Both should be independently retrievable
+        let r1 = store.get_item_analyses(&[item_id], "schema-1").unwrap();
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[&item_id].model, "model-a");
+        assert_eq!(r1[&item_id].payload_json, "{\"a\":1}");
+
+        let r2 = store.get_item_analyses(&[item_id], "schema-2").unwrap();
+        assert_eq!(r2.len(), 1);
+        assert_eq!(r2[&item_id].model, "model-b");
+        assert_eq!(r2[&item_id].payload_json, "{\"b\":2}");
+
+        // Counts should reflect both
+        let counts = store.counts().unwrap();
+        assert_eq!(counts.cached_analyses, 2);
+    }
+
+    #[test]
+    fn item_analyses_on_conflict_overwrite() {
+        let store = Store::open_in_memory().unwrap();
+        let feed = store
+            .create_feed(sample_feed("https://a.example/rss", "Test", &[]), 1000)
+            .unwrap();
+        let items = [NewItem {
+            guid: "g1".into(),
+            title: "Item One".into(),
+            ..Default::default()
+        }];
+        store.upsert_items(feed.id, &items, 1000).unwrap();
+        let item_id = store.list_items(feed.id, 10, 0, None, None).unwrap()[0].id;
+
+        // Initial insert
+        store
+            .upsert_item_analyses(
+                "schema-abc",
+                "model-v1",
+                &[(
+                    item_id,
+                    "hash-old".to_string(),
+                    "{\"old\":true}".to_string(),
+                )],
+                1000,
+            )
+            .unwrap();
+
+        // Overwrite with same (item_id, schema_hash)
+        store
+            .upsert_item_analyses(
+                "schema-abc",
+                "model-v2",
+                &[(
+                    item_id,
+                    "hash-new".to_string(),
+                    "{\"new\":true}".to_string(),
+                )],
+                2000,
+            )
+            .unwrap();
+
+        // Should have the new values
+        let results = store.get_item_analyses(&[item_id], "schema-abc").unwrap();
+        assert_eq!(results.len(), 1);
+        let analysis = &results[&item_id];
+        assert_eq!(analysis.content_hash, "hash-new");
+        assert_eq!(analysis.model, "model-v2");
+        assert_eq!(analysis.payload_json, "{\"new\":true}");
+        assert_eq!(analysis.analyzed_at, 2000);
+
+        // Counts should still be 1 (overwrite, not insert)
+        let counts = store.counts().unwrap();
+        assert_eq!(counts.cached_analyses, 1);
+    }
+
+    #[test]
+    fn item_analyses_cascade_delete_on_delete_feed() {
+        let store = Store::open_in_memory().unwrap();
+        let feed = store
+            .create_feed(sample_feed("https://a.example/rss", "Test", &[]), 1000)
+            .unwrap();
+        let items = [NewItem {
+            guid: "g1".into(),
+            title: "Item One".into(),
+            ..Default::default()
+        }];
+        store.upsert_items(feed.id, &items, 1000).unwrap();
+        let item_id = store.list_items(feed.id, 10, 0, None, None).unwrap()[0].id;
+
+        store
+            .upsert_item_analyses(
+                "schema-abc",
+                "model-v1",
+                &[(item_id, "hash".to_string(), "{}".to_string())],
+                1000,
+            )
+            .unwrap();
+
+        let counts_before = store.counts().unwrap();
+        assert_eq!(counts_before.cached_analyses, 1);
+
+        // Delete feed should cascade to items and then to item_analyses
+        store.delete_feed(feed.id).unwrap();
+
+        let counts_after = store.counts().unwrap();
+        assert_eq!(counts_after.cached_analyses, 0);
+
+        // Lookup should return empty
+        let results = store.get_item_analyses(&[item_id], "schema-abc").unwrap();
+        assert!(results.is_empty());
+    }
+
+    #[test]
+    fn item_analyses_purge_expired() {
+        let store = Store::open_in_memory().unwrap();
+        let feed = store
+            .create_feed(sample_feed("https://a.example/rss", "Test", &[]), 1000)
+            .unwrap();
+
+        // Insert two items with different cached_at timestamps
+        store
+            .upsert_items(
+                feed.id,
+                &[NewItem {
+                    guid: "old".into(),
+                    title: "Old Item".into(),
+                    ..Default::default()
+                }],
+                500,
+            )
+            .unwrap();
+        store
+            .upsert_items(
+                feed.id,
+                &[NewItem {
+                    guid: "new".into(),
+                    title: "New Item".into(),
+                    ..Default::default()
+                }],
+                2000,
+            )
+            .unwrap();
+
+        let items = store.list_items(feed.id, 10, 0, None, None).unwrap();
+        let old_item = items.iter().find(|i| i.guid == "old").unwrap();
+        let new_item = items.iter().find(|i| i.guid == "new").unwrap();
+
+        // Insert analyses with different timestamps
+        store
+            .upsert_item_analyses(
+                "schema-old",
+                "model",
+                &[(old_item.id, "h1".to_string(), "{}".to_string())],
+                500,
+            )
+            .unwrap();
+        store
+            .upsert_item_analyses(
+                "schema-new",
+                "model",
+                &[(new_item.id, "h2".to_string(), "{}".to_string())],
+                2000,
+            )
+            .unwrap();
+
+        let counts_before = store.counts().unwrap();
+        assert_eq!(counts_before.cached_analyses, 2);
+
+        // Purge with cutoff at 1000 should remove the old item and its analysis
+        store.purge_expired(1000).unwrap();
+
+        // Old item should be gone
+        let old_after = store
+            .get_item_analyses(&[old_item.id], "schema-old")
+            .unwrap();
+        assert!(old_after.is_empty());
+
+        // New item's analysis should still exist
+        let new_after = store
+            .get_item_analyses(&[new_item.id], "schema-new")
+            .unwrap();
+        assert_eq!(new_after.len(), 1);
+
+        // Count should be 1 (only the new analysis remains)
+        let counts_after = store.counts().unwrap();
+        assert_eq!(counts_after.cached_analyses, 1);
+    }
+
+    #[test]
+    fn item_analyses_purge_all_cache() {
+        let store = Store::open_in_memory().unwrap();
+        let feed = store
+            .create_feed(sample_feed("https://a.example/rss", "Test", &[]), 1000)
+            .unwrap();
+        let items = [NewItem {
+            guid: "g1".into(),
+            title: "Item One".into(),
+            ..Default::default()
+        }];
+        store.upsert_items(feed.id, &items, 1000).unwrap();
+        let item_id = store.list_items(feed.id, 10, 0, None, None).unwrap()[0].id;
+
+        store
+            .upsert_item_analyses(
+                "schema-abc",
+                "model",
+                &[(item_id, "hash".to_string(), "{}".to_string())],
+                1000,
+            )
+            .unwrap();
+
+        let counts_before = store.counts().unwrap();
+        assert_eq!(counts_before.cached_analyses, 1);
+
+        // Purge all cache
+        store.purge_all_cache().unwrap();
+
+        let counts_after = store.counts().unwrap();
+        assert_eq!(counts_after.cached_analyses, 0);
+
+        // Lookup should return empty
+        let results = store.get_item_analyses(&[item_id], "schema-abc").unwrap();
+        assert!(results.is_empty());
+
+        // Feed should still exist (subscriptions preserved)
+        assert!(store.get_feed(feed.id).unwrap().is_some());
+    }
+
+    #[test]
+    fn item_analyses_counts_reflects_stored_entries() {
+        let store = Store::open_in_memory().unwrap();
+        let feed = store
+            .create_feed(sample_feed("https://a.example/rss", "Test", &[]), 1000)
+            .unwrap();
+        let items = [
+            NewItem {
+                guid: "g1".into(),
+                title: "Item One".into(),
+                ..Default::default()
+            },
+            NewItem {
+                guid: "g2".into(),
+                title: "Item Two".into(),
+                ..Default::default()
+            },
+        ];
+        store.upsert_items(feed.id, &items, 1000).unwrap();
+        let item_ids: Vec<i64> = store
+            .list_items(feed.id, 10, 0, None, None)
+            .unwrap()
+            .iter()
+            .map(|i| i.id)
+            .collect();
+
+        let counts = store.counts().unwrap();
+        assert_eq!(counts.cached_analyses, 0);
+
+        // Insert one analysis
+        store
+            .upsert_item_analyses(
+                "schema-1",
+                "model",
+                &[(item_ids[0], "h1".to_string(), "{}".to_string())],
+                1000,
+            )
+            .unwrap();
+        assert_eq!(store.counts().unwrap().cached_analyses, 1);
+
+        // Insert another
+        store
+            .upsert_item_analyses(
+                "schema-2",
+                "model",
+                &[(item_ids[1], "h2".to_string(), "{}".to_string())],
+                1000,
+            )
+            .unwrap();
+        assert_eq!(store.counts().unwrap().cached_analyses, 2);
+
+        // Batch insert multiple
+        store
+            .upsert_item_analyses(
+                "schema-3",
+                "model",
+                &[
+                    (item_ids[0], "h3".to_string(), "{}".to_string()),
+                    (item_ids[1], "h4".to_string(), "{}".to_string()),
+                ],
+                1000,
+            )
+            .unwrap();
+        assert_eq!(store.counts().unwrap().cached_analyses, 4);
     }
 }
