@@ -116,11 +116,14 @@ Or run in Streamable HTTP mode:
 The `group_digest` tool can classify and cluster digest items with a GLiNER2.5 NER sidecar (`syndicrate-ner`, a separate crate in `sidecar/`). The sidecar is opt-in via Docker Compose profiles, joins the internal `syndicrate-net` network under the alias `ner`, and publishes no host ports:
 
 ```bash
+# Persist SYNDICRATE_NER_URL in .env so future restarts keep NER enabled:
+echo 'SYNDICRATE_NER_URL=http://ner:8090' >> .env
+
 # CPU-only sidecar (enable alongside the main service)
-SYNDICRATE_NER_URL=http://ner:8090 docker compose --profile ner-cpu up -d --build
+docker compose --profile ner-cpu up -d --build
 
 # CUDA sidecar (requires the NVIDIA Container Toolkit; DGX Spark GB10 = compute capability 121)
-SYNDICRATE_NER_URL=http://ner:8090 docker compose --profile ner-gpu up -d --build
+docker compose --profile ner-gpu up -d --build
 ```
 
 - The first start downloads the GLiNER2.5 model into the persistent `syndicrate-ner-models` volume (cached across restarts; `start_period` allows time for the download).
