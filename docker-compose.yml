@@ -11,6 +11,11 @@ services:
       SYNDICRATE_FRESHNESS_TTL_SECS: ${SYNDICRATE_FRESHNESS_TTL_SECS:-1800}
       SYNDICRATE_RETENTION_DAYS: ${SYNDICRATE_RETENTION_DAYS:-30}
       SYNDICRATE_LOG_FORMAT: ${SYNDICRATE_LOG_FORMAT:-json}
+      SYNDICRATE_NER_URL: ${SYNDICRATE_NER_URL:-}
+      SYNDICRATE_NER_TOKEN: ${SYNDICRATE_NER_TOKEN:-}
+      SYNDICRATE_NER_TIMEOUT_SECS: ${SYNDICRATE_NER_TIMEOUT_SECS:-30}
+    networks:
+      - syndicrate-net
     ports:
       - "127.0.0.1:${SYNDICRATE_HOST_PORT:-8088}:8088"
     volumes:
@@ -23,5 +28,74 @@ services:
       start_period: 5s
     restart: unless-stopped
 
+  # CPU-only GLiNER2.5 NER sidecar (enable with: docker compose --profile ner-cpu up -d --build).
+  # Reachable from the syndicrate service as http://ner:8090; no host ports are published.
+  # The first start downloads the model into the syndicrate-ner-models volume.
+  syndicrate-ner:
+    profiles: ["ner-cpu"]
+    build:
+      context: ./sidecar
+      dockerfile: Dockerfile
+    environment:
+      SYNDICRATE_NER_TOKEN: ${SYNDICRATE_NER_TOKEN:-}
+      SYNDICRATE_NER_MODEL_VARIANT: ${SYNDICRATE_NER_MODEL_VARIANT:-multi}
+      SYNDICRATE_NER_BATCH_SIZE: ${SYNDICRATE_NER_BATCH_SIZE:-16}
+      SYNDICRATE_NER_MAX_WORDS: ${SYNDICRATE_NER_MAX_WORDS:-256}
+      SYNDICRATE_NER_MAX_QUEUED: ${SYNDICRATE_NER_MAX_QUEUED:-8}
+    networks:
+      syndicrate-net:
+        aliases:
+          - ner
+    volumes:
+      - syndicrate-ner-models:/models
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8090/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 300s
+    restart: unless-stopped
+
+  # CUDA-enabled GLiNER2.5 NER sidecar (enable with: docker compose --profile ner-gpu up -d --build).
+  # Requires the NVIDIA Container Toolkit on the host. CUDA_COMPUTE_CAP defaults to 121 (DGX Spark GB10).
+  syndicrate-ner-gpu:
+    profiles: ["ner-gpu"]
+    build:
+      context: ./sidecar
+      dockerfile: Dockerfile.cuda
+      args:
+        CUDA_COMPUTE_CAP: "${SYNDICRATE_CUDA_COMPUTE_CAP:-121}"
+    environment:
+      SYNDICRATE_NER_TOKEN: ${SYNDICRATE_NER_TOKEN:-}
+      SYNDICRATE_NER_MODEL_VARIANT: ${SYNDICRATE_NER_MODEL_VARIANT:-multi}
+      SYNDICRATE_NER_BATCH_SIZE: ${SYNDICRATE_NER_BATCH_SIZE:-32}
+      SYNDICRATE_NER_MAX_WORDS: ${SYNDICRATE_NER_MAX_WORDS:-256}
+      SYNDICRATE_NER_MAX_QUEUED: ${SYNDICRATE_NER_MAX_QUEUED:-8}
+    networks:
+      syndicrate-net:
+        aliases:
+          - ner
+    volumes:
+      - syndicrate-ner-models:/models
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities:
+                - gpu
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8090/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 300s
+    restart: unless-stopped
+
+networks:
+  syndicrate-net: {}
+
 volumes:
   syndicrate-data:
+  syndicrate-ner-models: {}

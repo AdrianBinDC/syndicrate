@@ -11,6 +11,7 @@ use syndicrate::clients::podcastindex::PodcastIndexClient;
 use syndicrate::clients::{FallbackPodcastDirectory, PodcastDirectory};
 use syndicrate::config::Config;
 use syndicrate::http::run_http;
+use syndicrate::ner::HttpGlinerEnricher;
 use syndicrate::server::SyndicrateServer;
 use syndicrate::service::SyndicrateService;
 use syndicrate::skills::SkillRegistry;
@@ -104,6 +105,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         directory,
         Arc::clone(&telemetry),
     );
+
+    // Wire NER sidecar enricher when configured.
+    let service = if let Some(ref ner_url) = config.ner_url {
+        let enricher = HttpGlinerEnricher::new(
+            ner_url.clone(),
+            config.ner_auth_token.clone(),
+            config.ner_timeout_secs,
+        )?;
+        telemetry.set_ner_enabled(true);
+        info!(ner_enabled = true, "NER sidecar integration enabled");
+        service.with_enricher(Arc::new(enricher))
+    } else {
+        service
+    };
 
     // Background periodic cache retention sweeper.
     {

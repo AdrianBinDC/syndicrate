@@ -74,6 +74,65 @@ Use `include_summary`, `summary_max_chars`, and `include_content` to control res
 - **Full stored summaries**: `include_summary: true, summary_max_chars: 0, include_content: false`
 - **With full content**: `include_summary: true, include_content: true`
 
+## Grouping & Categorization with `group_digest`
+
+`group_digest` builds the same digest window as `get_digest`, then uses the optional GLiNER2.5 NER sidecar to classify and cluster items into story groups. It requires `SYNDICRATE_NER_URL` to be configured (start the sidecar with `docker compose --profile ner-cpu up -d --build`, or `--profile ner-gpu` on CUDA hosts); without it the tool returns a clear "not configured" error.
+
+Two grouping modes:
+
+1. **Dynamic categories** — pass `categories` with your own zero-shot labels (e.g. `["AI & Hardware", "Security", "Markets"]`). Each item is bucketed into its best-matching category; items scoring below `classification_threshold` (default `0.35`) land in `"Uncategorized"`. Set `multi_label: true` to allow an item in multiple buckets.
+2. **Entity auto-clustering** — omit `categories`. The sidecar extracts entities (default types: `organization`, `product`, `technology`, `person`; narrow with `entity_types`) and items are clustered by shared entities. Tune extraction sensitivity with `threshold` (default `0.45`).
+
+The response contains `groups[]`, each with `label`, `grouping_basis` (`"category"` or `"entity"`), `item_count`, aggregated `top_entities`, and the grouped `items`. Analyses are cached in SQLite by schema + content hash, so repeated calls over unchanged content are fast (`analysis_cache_hits` in the response).
+
+For compact synthesis on large digests (`limit: 50..200`), set `include_summary: false`: `include_item_entities` already defaults to `false` (groups carry headline/link/timestamp metadata plus group-level `top_entities` without per-item entity arrays — set `include_item_entities: true` only when per-item entity spans are needed).
+
+### Category Digest (compact)
+
+```json
+{
+  "since": "24h",
+  "categories": ["AI & Hardware", "Security", "Markets"],
+  "include_summary": false,
+  "include_content": false
+}
+```
+
+### Topic-Filtered Briefing (`only_categories`)
+
+When the user asks for **one specific topic** across many feeds (e.g. *"morning political news"* or *"AI updates"*), **do not** pull 100+ mixed items via `get_digest` and filter them in your context window. Instead, pass **3–6 competing `categories`** to `group_digest` (never a single category alone, which softmaxes to `1.0` on every item) and set `only_categories` to return only the matching bucket(s). The full multi-category analysis stays cached in SQLite, so follow-up topic slices are instant cache hits:
+
+```json
+{
+  "since": "2026-12-16T05:00:00Z",
+  "limit": 200,
+  "categories": [
+    "US Politics & Government",
+    "Foreign Policy & Geopolitics",
+    "Tech & Science",
+    "Business & Markets",
+    "Sports & Culture"
+  ],
+  "only_categories": ["US Politics & Government", "Foreign Policy & Geopolitics"],
+  "include_uncategorized": false,
+  "include_summary": false,
+  "include_item_entities": false,
+  "background_refresh": true
+}
+```
+
+### Entity-Clustering Digest (omit `categories`)
+
+```json
+{
+  "tag": "tech",
+  "since": "7d",
+  "entity_types": ["organization", "product"],
+  "include_summary": false,
+  "include_content": false
+}
+```
+
 ## Best Practices
 
 1. **Use appropriate time windows**: Shorter windows (`24h`, `7d`) for daily digests, longer windows (`30d`, `90d`) for weekly/monthly reviews

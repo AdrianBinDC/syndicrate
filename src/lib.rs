@@ -2,6 +2,7 @@ pub mod clients;
 pub mod config;
 pub mod error;
 pub mod http;
+pub mod ner;
 pub mod parser;
 pub mod security;
 pub mod server;

@@ -1561,6 +1561,7 @@ async fn mcp_tools_have_correct_annotations() {
         ("search_podcasts", true, false, true, true),
         ("read_feed", true, false, true, true),
         ("get_digest", true, false, true, true),
+        ("group_digest", true, false, true, true),
         ("create_feed", false, false, false, true),
         ("update_feed", false, false, true, false),
         ("delete_feed", false, true, true, false),
@@ -1702,9 +1703,9 @@ async fn mcp_tools_expose_object_output_schemas_and_structured_content() {
     });
     let client = ().serve(client_io).await.unwrap();
 
-    // 1. All 13 tools must expose an object-rooted outputSchema in tools/list
+    // 1. All 14 tools must expose an object-rooted outputSchema in tools/list
     let tools = client.list_all_tools().await.unwrap();
-    assert_eq!(tools.len(), 13);
+    assert_eq!(tools.len(), 14);
     for tool in &tools {
         let schema = tool
             .output_schema
@@ -1952,7 +1953,7 @@ async fn mcp_cache_hints_and_deterministic_tool_ordering() {
     let mut sorted_names = tool_names.clone();
     sorted_names.sort_unstable();
     assert_eq!(tool_names, sorted_names, "tools/list must be sorted");
-    assert_eq!(tool_names.len(), 13);
+    assert_eq!(tool_names.len(), 14);
 
     // 3. resources/list returns ttl_ms == Some(60_000) and Private.
     let resources_res = client.list_resources(None).await.unwrap();

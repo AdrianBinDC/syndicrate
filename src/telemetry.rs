@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -61,6 +61,7 @@ pub struct TelemetrySnapshot {
     pub cache: CacheMetrics,
     pub network: NetworkMetrics,
     pub security: SecurityMetrics,
+    pub ner: NerMetrics,
     pub providers: BTreeMap<String, u64>,
     pub tools: BTreeMap<String, ToolMetrics>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -88,6 +89,16 @@ pub struct SecurityMetrics {
     pub ssrf_blocks: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, JsonSchema)]
+pub struct NerMetrics {
+    pub enabled: bool,
+    pub batches: u64,
+    pub items_analyzed: u64,
+    pub cache_hits: u64,
+    pub errors: u64,
+    pub avg_batch_ms: u64,
+}
+
 /// Thread-safe, zero-PII in-process telemetry collector with optional OTLP/HTTP JSON export.
 pub struct Telemetry {
     started_at_unix: u64,
@@ -100,6 +111,12 @@ pub struct Telemetry {
     network_errors: AtomicU64,
     provider_fallbacks: AtomicU64,
     ssrf_blocks: AtomicU64,
+    ner_enabled: AtomicBool,
+    ner_batches: AtomicU64,
+    ner_items_analyzed: AtomicU64,
+    ner_cache_hits: AtomicU64,
+    ner_errors: AtomicU64,
+    ner_total_batch_ms: AtomicU64,
     providers: Mutex<BTreeMap<String, u64>>,
     tools: Mutex<BTreeMap<String, ToolAccumulator>>,
 }
@@ -118,6 +135,12 @@ impl Telemetry {
             network_errors: AtomicU64::new(0),
             provider_fallbacks: AtomicU64::new(0),
             ssrf_blocks: AtomicU64::new(0),
+            ner_enabled: AtomicBool::new(false),
+            ner_batches: AtomicU64::new(0),
+            ner_items_analyzed: AtomicU64::new(0),
+            ner_cache_hits: AtomicU64::new(0),
+            ner_errors: AtomicU64::new(0),
+            ner_total_batch_ms: AtomicU64::new(0),
             providers: Mutex::new(BTreeMap::new()),
             tools: Mutex::new(BTreeMap::new()),
         }
@@ -155,6 +178,31 @@ impl Telemetry {
 
     pub fn record_ssrf_block(&self) {
         self.ssrf_blocks.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn set_ner_enabled(&self, enabled: bool) {
+        self.ner_enabled.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Record a single NER batch analysis. Only aggregate counts and durations are stored — never entity text or URLs.
+    pub fn record_ner_batch(
+        &self,
+        items_analyzed: u64,
+        cache_hits: u64,
+        duration_ms: u64,
+        is_error: bool,
+    ) {
+        if items_analyzed > 0 || is_error {
+            self.ner_batches.fetch_add(1, Ordering::Relaxed);
+            self.ner_total_batch_ms
+                .fetch_add(duration_ms, Ordering::Relaxed);
+        }
+        self.ner_items_analyzed
+            .fetch_add(items_analyzed, Ordering::Relaxed);
+        self.ner_cache_hits.fetch_add(cache_hits, Ordering::Relaxed);
+        if is_error {
+            self.ner_errors.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Record a call to a known static provider name (`"podcastindex"`, `"apple"`, `"direct"`).
@@ -237,6 +285,18 @@ impl Telemetry {
             security: SecurityMetrics {
                 ssrf_blocks: self.ssrf_blocks.load(Ordering::Relaxed),
             },
+            ner: {
+                let batches = self.ner_batches.load(Ordering::Relaxed);
+                let total_ms = self.ner_total_batch_ms.load(Ordering::Relaxed);
+                NerMetrics {
+                    enabled: self.ner_enabled.load(Ordering::Relaxed),
+                    batches,
+                    items_analyzed: self.ner_items_analyzed.load(Ordering::Relaxed),
+                    cache_hits: self.ner_cache_hits.load(Ordering::Relaxed),
+                    errors: self.ner_errors.load(Ordering::Relaxed),
+                    avg_batch_ms: total_ms.checked_div(batches).unwrap_or(0),
+                }
+            },
             providers,
             tools,
             store,
@@ -288,7 +348,11 @@ impl Telemetry {
                         counter_metric("syndicrate.network.fetches", "Upstream feed fetches", snap.network.fetches),
                         counter_metric("syndicrate.network.errors", "Upstream network errors", snap.network.errors),
                         counter_metric("syndicrate.provider.fallbacks", "PodcastIndex-to-Apple fallbacks", snap.network.provider_fallbacks),
-                        counter_metric("syndicrate.security.ssrf_blocks", "Blocked SSRF attempts", snap.security.ssrf_blocks)
+                        counter_metric("syndicrate.security.ssrf_blocks", "Blocked SSRF attempts", snap.security.ssrf_blocks),
+                        counter_metric("syndicrate.ner.batches", "NER sidecar batch requests", snap.ner.batches),
+                        counter_metric("syndicrate.ner.items_analyzed", "Items sent to NER sidecar", snap.ner.items_analyzed),
+                        counter_metric("syndicrate.ner.cache_hits", "NER results served from cache", snap.ner.cache_hits),
+                        counter_metric("syndicrate.ner.errors", "NER sidecar errors", snap.ner.errors)
                     ]
                 }]
             }]
@@ -355,5 +419,65 @@ mod tests {
         let otlp = t.build_otlp_payload().to_string();
         assert!(otlp.contains("syndicrate.cache.hits"));
         assert!(!otlp.contains("secret.example.com"));
+    }
+
+    #[test]
+    fn ner_metrics_track_counters_without_pii() {
+        let t = Telemetry::new(false);
+        t.set_ner_enabled(true);
+
+        // Record a successful batch: 5 items analyzed, 2 cache hits, 120ms, no error
+        t.record_ner_batch(5, 2, 120, false);
+        // Record a failed batch: 3 items analyzed, 0 cache hits, 80ms, error
+        t.record_ner_batch(3, 0, 80, true);
+
+        let snap = t.snapshot(None);
+        assert!(snap.ner.enabled);
+        assert_eq!(snap.ner.batches, 2);
+        assert_eq!(snap.ner.items_analyzed, 8);
+        assert_eq!(snap.ner.cache_hits, 2);
+        assert_eq!(snap.ner.errors, 1);
+        // avg_batch_ms = (120 + 80) / 2 = 100
+        assert_eq!(snap.ner.avg_batch_ms, 100);
+
+        // Zero-PII: serialized snapshot must not contain any entity text or URLs
+        let serialized = serde_json::to_string(&snap).unwrap();
+        assert!(!serialized.contains("entity"));
+        assert!(!serialized.contains("http"));
+
+        // OTLP payload must include NER counters
+        let otlp = t.build_otlp_payload().to_string();
+        assert!(otlp.contains("syndicrate.ner.batches"));
+        assert!(otlp.contains("syndicrate.ner.items_analyzed"));
+        assert!(otlp.contains("syndicrate.ner.cache_hits"));
+        assert!(otlp.contains("syndicrate.ner.errors"));
+    }
+
+    #[test]
+    fn ner_metrics_disabled_by_default() {
+        let t = Telemetry::new(false);
+        let snap = t.snapshot(None);
+        assert!(!snap.ner.enabled);
+        assert_eq!(snap.ner.batches, 0);
+        assert_eq!(snap.ner.items_analyzed, 0);
+        assert_eq!(snap.ner.cache_hits, 0);
+        assert_eq!(snap.ner.errors, 0);
+        assert_eq!(snap.ner.avg_batch_ms, 0);
+    }
+
+    #[test]
+    fn ner_cache_only_hits_do_not_dilute_avg_batch_ms() {
+        let t = Telemetry::new(false);
+        t.set_ner_enabled(true);
+        t.record_ner_batch(10, 0, 200, false);
+        t.record_ner_batch(0, 10, 0, false);
+        t.record_ner_batch(0, 10, 0, false);
+        t.record_ner_batch(0, 10, 0, false);
+
+        let snap = t.snapshot(None);
+        assert_eq!(snap.ner.batches, 1);
+        assert_eq!(snap.ner.items_analyzed, 10);
+        assert_eq!(snap.ner.cache_hits, 30);
+        assert_eq!(snap.ner.avg_batch_ms, 200);
     }
 }

@@ -23,6 +23,7 @@ use serde_json::json;
 use tracing::info;
 
 use crate::error::{Result as AppResult, SyndicrateError};
+use crate::ner::GroupedDigestResponse;
 use crate::service::{
     DigestResponse, PodcastSearchToolResponse, PreviewFeedResponse, ReadFeedResponse,
     SyndicrateService,
@@ -39,6 +40,7 @@ syndicrate is a privacy-preserving RSS, Atom, JSON Feed, and podcast MCP server.
 - Use `create_feed`, `list_feeds`, `get_feed`, `update_feed`, and `delete_feed` to manage subscriptions and tags.
 - Use `read_feed` to browse paginated items for a single feed (cache-first with ETag/304 conditional refresh).
 - Use `get_digest` for recent updates across all feeds or by tag, and `search_items` for full-text search over cached articles and episodes. `read_feed`, `get_digest`, and `search_items` return `total` and `has_more` for pagination via `offset`.
+- Use `group_digest` to classify and group recent digest items by NER sidecar categories or entity-driven story clustering (requires SYNDICRATE_NER_URL). When the user asks for a specific topic (e.g. 'political news', 'AI updates') across many feeds, prefer `group_digest` with 3-6 competing `categories` + `only_categories` (and `include_summary=false`, `include_item_entities=false`, `background_refresh=true`) instead of pulling 100+ mixed items via `get_digest`. Supports SQLite-backed analysis caching.
 - Items include RFC3339 UTC `published_at_iso` alongside `published_at`; `since`/`until` accept RFC3339 (with timezone offsets), `YYYY-MM-DD`, Unix seconds, or relative windows (`24h`/`7d`). Set `include_summary=false` for compact headline/link/timestamp listings, and `include_content=true` when full body text is needed.
 - Use `purge_cache` for cache maintenance and `get_stats` (or `rss://stats`) for privacy-scrubbed aggregate telemetry.
 - Use `load_skill` (omit arguments to list, or pass a skill name or `skill://` URI to read) to load workflow guides for feed management, digests, search, and podcast discovery.";
@@ -113,6 +115,14 @@ pub struct PreviewFeedArgs {
     /// Include full article/episode `content_text` on returned items (default: false, returning compact metadata and `summary`).
     #[serde(default)]
     pub include_content: bool,
+    /// Include per-item `entities` arrays on each returned item (default: false for compact payloads; group-level `top_entities` is always included). Set to true when per-item entity spans are needed.
+    #[serde(default)]
+    pub include_item_entities: bool,
+    /// Optional subset of `categories` to retain in the returned `groups` (case-insensitive match). Pass 3-6 competing `categories` so the classifier separates topics cleanly, then use `only_categories` to return only the topic(s) you want (dramatically reducing payload size).
+    pub only_categories: Option<Vec<String>>,
+    /// Include the `Uncategorized` fallback group in category mode (default: true). Set to false to omit items that did not match any category.
+    #[serde(default = "default_true")]
+    pub include_uncategorized: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -141,6 +151,14 @@ pub struct ReadFeedArgs {
     /// Include full article/episode `content_text` on returned items (default: false, returning compact metadata and `summary`).
     #[serde(default)]
     pub include_content: bool,
+    /// Include per-item `entities` arrays on each returned item (default: false for compact payloads; group-level `top_entities` is always included). Set to true when per-item entity spans are needed.
+    #[serde(default)]
+    pub include_item_entities: bool,
+    /// Optional subset of `categories` to retain in the returned `groups` (case-insensitive match). Pass 3-6 competing `categories` so the classifier separates topics cleanly, then use `only_categories` to return only the topic(s) you want (dramatically reducing payload size).
+    pub only_categories: Option<Vec<String>>,
+    /// Include the `Uncategorized` fallback group in category mode (default: true). Set to false to omit items that did not match any category.
+    #[serde(default = "default_true")]
+    pub include_uncategorized: bool,
 }
 
 #[derive(Debug, Deserialize, Default, JsonSchema)]
@@ -173,6 +191,65 @@ pub struct DigestArgs {
     /// Include full article/episode `content_text` on returned items (default: false, returning compact metadata and `summary`).
     #[serde(default)]
     pub include_content: bool,
+    /// Include per-item `entities` arrays on each returned item (default: false for compact payloads; group-level `top_entities` is always included). Set to true when per-item entity spans are needed.
+    #[serde(default)]
+    pub include_item_entities: bool,
+    /// Optional subset of `categories` to retain in the returned `groups` (case-insensitive match). Pass 3-6 competing `categories` so the classifier separates topics cleanly, then use `only_categories` to return only the topic(s) you want (dramatically reducing payload size).
+    pub only_categories: Option<Vec<String>>,
+    /// Include the `Uncategorized` fallback group in category mode (default: true). Set to false to omit items that did not match any category.
+    #[serde(default = "default_true")]
+    pub include_uncategorized: bool,
+}
+
+#[derive(Debug, Deserialize, Default, JsonSchema)]
+pub struct GroupDigestArgs {
+    /// Optional tag filter (e.g. "tech" or "podcasts").
+    pub tag: Option<String>,
+    /// Optional feed type filter ("rss", "atom", "json", or "podcast").
+    pub feed_type: Option<String>,
+    /// Only include items published on or after this RFC3339 timestamp (supports timezone offsets), "YYYY-MM-DD" date, Unix seconds, or relative window like "24h" / "7d" (default: "24h").
+    pub since: Option<String>,
+    /// Only include items published on or before this RFC3339 timestamp (supports timezone offsets), "YYYY-MM-DD" date (23:59:59Z), Unix seconds, or relative window.
+    pub until: Option<String>,
+    /// Maximum items to return (default: 50, max: 200).
+    #[serde(default = "default_group_digest_limit")]
+    pub limit: usize,
+    /// Pagination offset (default: 0).
+    #[serde(default)]
+    pub offset: usize,
+    /// Zero-shot category labels to classify items into (e.g. ["AI & Hardware", "Security"]). When provided, items are grouped by category. When omitted, entity-driven story clustering is used.
+    pub categories: Option<Vec<String>>,
+    /// When true, an item can appear in multiple category buckets (default: false).
+    #[serde(default)]
+    pub multi_label: bool,
+    /// Entity types for NER extraction (e.g. ["organization", "product", "technology", "person"]). Defaults to all four when omitted.
+    pub entity_types: Option<Vec<String>>,
+    /// Minimum entity confidence threshold for extraction (default: 0.45).
+    pub threshold: Option<f32>,
+    /// Minimum category classification confidence to assign an item to a bucket (default: 0.35).
+    pub classification_threshold: Option<f32>,
+    /// Refresh stale feeds (past freshness TTL) before building the digest (default: true).
+    #[serde(default = "default_true")]
+    pub refresh_stale: bool,
+    /// When true (with refresh_stale=true), return cached digest items immediately and refresh stale feeds asynchronously in the background (stale-while-revalidate; default: false).
+    #[serde(default)]
+    pub background_refresh: bool,
+    /// Include item `summary` text on returned items (default: true). Set to false for compact headline/link/timestamp listings.
+    #[serde(default = "default_true")]
+    pub include_summary: bool,
+    /// Maximum characters per item summary in digest responses (default: 280; set to 0 for full stored summary up to 1000 chars). Ignored when include_summary=false.
+    pub summary_max_chars: Option<usize>,
+    /// Include full article/episode `content_text` on returned items (default: false, returning compact metadata and `summary`).
+    #[serde(default)]
+    pub include_content: bool,
+    /// Include per-item `entities` arrays on each returned item (default: false for compact payloads; group-level `top_entities` is always included). Set to true when per-item entity spans are needed.
+    #[serde(default)]
+    pub include_item_entities: bool,
+    /// Optional subset of `categories` to retain in the returned `groups` (case-insensitive match). Pass 3-6 competing `categories` so the classifier separates topics cleanly, then use `only_categories` to return only the topic(s) you want (dramatically reducing payload size).
+    pub only_categories: Option<Vec<String>>,
+    /// Include the `Uncategorized` fallback group in category mode (default: true). Set to false to omit items that did not match any category.
+    #[serde(default = "default_true")]
+    pub include_uncategorized: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -245,6 +322,10 @@ fn default_limit() -> usize {
 
 fn default_digest_limit() -> usize {
     30
+}
+
+fn default_group_digest_limit() -> usize {
+    50
 }
 
 fn default_podcast_limit() -> usize {
@@ -531,7 +612,7 @@ impl SyndicrateServer {
     #[tool(
         name = "list_feeds",
         title = "List Subscribed Feeds",
-        description = "List subscribed RSS, Atom, JSON, and podcast feeds, optionally filtered by tag, feed_type, or title/URL substring query. Set include_description=false for compact directory listings.",
+        description = "List subscribed feeds (not needed before group_digest or get_digest; set include_description=false for compact listings). Supports optional filtering by tag, feed_type, or title/URL substring query.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -742,7 +823,7 @@ impl SyndicrateServer {
     #[tool(
         name = "get_digest",
         title = "Get Feed Digest",
-        description = "Build a chronological digest of recent articles and podcast episodes across all feeds or filtered by tag and/or feed_type (default window: last 7d). Returns `total` and `has_more` to signal when more matching items remain via `offset`. Includes RFC3339 published_at_iso timestamps, caps item summaries at 280 chars by default (override via summary_max_chars or set to 0 for full stored summary), and omits full content_text by default for compact payloads; set include_content=true to include it, include_summary=false for headline-only scans, or background_refresh=true for instant stale-while-revalidate responses.",
+        description = "Raw ungrouped chronological dump of all recent items (prefer group_digest instead for topic-filtered news briefings like politics/AI or story clustering). Supports optional tag/feed_type filters, `total` + `has_more` pagination via `offset`, RFC3339 published_at_iso timestamps, summary_max_chars (default 280; 0 for full stored summary), include_summary=false, include_content=true, and background_refresh=true.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -824,9 +905,101 @@ impl SyndicrateServer {
     }
 
     #[tool(
+        name = "group_digest",
+        title = "Filter & Group News Digest by Topic or Story",
+        description = "PREFERRED for topic news briefings (e.g. politics, AI, security, markets) or story clustering across feeds in ONE call — filters and groups recent items server-side via local GPU NER using 3-6 competing categories + only_categories (much faster and smaller than list_feeds/get_digest/read_feed). Returns groups with `label`, `grouping_basis`, `item_count`, `top_entities`, and grouped items, cached in SQLite. Always pass 3-6 competing `categories` (never a single label alone) with optional `only_categories` and `include_uncategorized=false`, or omit `categories` for entity clustering. Caps summaries at 280 chars (summary_max_chars=0 for full), omits content_text and per-item entities by default (include_item_entities=true or include_content=true to opt in, include_summary=false for headlines), and supports background_refresh=true. Requires SYNDICRATE_NER_URL.",
+        annotations(
+            read_only_hint = true,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn group_digest(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(args): Parameters<GroupDigestArgs>,
+    ) -> std::result::Result<Json<GroupedDigestResponse>, ErrorData> {
+        self.tracked("group_digest", || async move {
+            let now = Utc::now().timestamp();
+            let since_str = args.since.as_deref().unwrap_or("24h");
+            let since = parse_since(Some(since_str), now)?;
+            let until = parse_until(args.until.as_deref(), now)?;
+            validate_time_range(since, until)?;
+
+            let ct = context.ct.clone();
+
+            let request = crate::service::GroupDigestRequest {
+                tag: args.tag.clone(),
+                feed_type: args.feed_type.clone(),
+                since,
+                until,
+                limit: args.limit,
+                offset: args.offset,
+                categories: args.categories.clone(),
+                multi_label: args.multi_label,
+                entity_types: args.entity_types.clone(),
+                threshold: args.threshold,
+                classification_threshold: args.classification_threshold,
+                refresh_stale: args.refresh_stale,
+                background_refresh: args.background_refresh,
+            };
+
+            let result = tokio::select! {
+                _ = ct.cancelled() => Err(SyndicrateError::Cancelled),
+                res = self.service.group_digest(request) => res,
+            };
+
+            let mut resp = result?;
+            if !args.include_uncategorized {
+                resp.groups.retain(|g| g.label != "Uncategorized");
+            }
+            if let Some(only) = args.only_categories.as_ref() {
+                let keep: std::collections::HashSet<String> = only
+                    .iter()
+                    .map(|s| s.trim().to_lowercase())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !keep.is_empty() {
+                    resp.groups
+                        .retain(|g| keep.contains(&g.label.trim().to_lowercase()));
+                }
+            }
+            let max_chars = args
+                .summary_max_chars
+                .unwrap_or(DEFAULT_DIGEST_SUMMARY_MAX_CHARS);
+            if !args.include_content
+                || !args.include_summary
+                || !args.include_item_entities
+                || max_chars > 0
+            {
+                for group in &mut resp.groups {
+                    for entry in &mut group.items {
+                        if !args.include_content {
+                            entry.item.content_text = None;
+                        }
+                        if !args.include_item_entities {
+                            entry.entities.clear();
+                        }
+                        if !args.include_summary {
+                            entry.item.summary = None;
+                        } else if max_chars > 0 {
+                            if let Some(summary) = entry.item.summary.as_mut() {
+                                *summary = truncate_summary(summary, max_chars);
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(resp)
+        })
+        .await
+    }
+
+    #[tool(
         name = "search_items",
         title = "Search Cached Items",
-        description = "Full-text search (SQLite FTS5) across cached articles and podcast episodes, optionally filtered by feed_id, tag, feed_type, or since/until timestamps, and sorted by \"relevance\" (default) or \"newest\". Returns `count`, `total`, and `has_more` for pagination via `offset`. Includes RFC3339 published_at_iso timestamps and always searches full content_text while omitting it from returned items by default; set include_content=true to include it or include_summary=false for headline-only output.",
+        description = "Exact keyword/phrase lookup (SQLite FTS5, implicit AND — no boolean OR operator) over cached items; for broad topic news like 'politics' or 'AI', use group_digest instead. Supports feed_id, tag, feed_type, since/until, sort (\"relevance\" or \"newest\"), `total` + `has_more` pagination via `offset`, include_content=true, and include_summary=false.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -1288,7 +1461,9 @@ impl ServerHandler for SyndicrateServer {
                      `summary_max_chars`, set to `0` for full summaries, or `include_summary=false` for \
                      headline-only scans). Check `has_more` / `total` in the response and paginate with \
                      `offset` (setting `refresh_stale=false` on follow-up pages) if more items remain in \
-                     the window. Group key updates by topic or feed, \
+                     the window. For topic-based grouping, use `group_digest` with `categories` to \
+                     classify items into buckets, or omit `categories` for entity-driven story clustering. \
+                     Group key updates by topic or feed, \
                      highlight notable episodes or releases, and use `read_feed` or `search_items` \
                      when you need full item details."
                 );
