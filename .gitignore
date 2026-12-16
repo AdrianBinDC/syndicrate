@@ -8,3 +8,5 @@
 .DS_Store
 shakedown/
 sidecar/target/
+.superpowers/
+docs/superpowers/
