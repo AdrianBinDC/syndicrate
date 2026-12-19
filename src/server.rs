@@ -20,7 +20,7 @@ use rmcp::{tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::error::{Result as AppResult, SyndicrateError};
 use crate::ner::GroupedDigestResponse;
@@ -30,7 +30,7 @@ use crate::service::{
 };
 use crate::skills::SkillRegistry;
 use crate::store::{DigestItem, FeedRecord, PurgeSummary, SearchSort, UpdateFeedPatch};
-use crate::telemetry::TelemetrySnapshot;
+use crate::telemetry::{TelemetrySnapshot, SLOW_OP_WARN_MS};
 
 const DEFAULT_DIGEST_SUMMARY_MAX_CHARS: usize = 280;
 
@@ -555,23 +555,43 @@ impl SyndicrateServer {
                 let payload_bytes = serde_json::to_vec(&val)
                     .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
                     .len();
-                info!(
-                    tool = tool_name,
-                    duration_ms = elapsed_ms,
-                    payload_bytes,
-                    is_error = false,
-                    "mcp tool call"
-                );
+                if elapsed_ms >= SLOW_OP_WARN_MS {
+                    warn!(
+                        tool = tool_name,
+                        duration_ms = elapsed_ms,
+                        payload_bytes,
+                        is_error = false,
+                        "mcp tool call"
+                    );
+                } else {
+                    info!(
+                        tool = tool_name,
+                        duration_ms = elapsed_ms,
+                        payload_bytes,
+                        is_error = false,
+                        "mcp tool call"
+                    );
+                }
                 Ok(Json(val))
             }
             Err(err) => {
-                info!(
-                    tool = tool_name,
-                    duration_ms = elapsed_ms,
-                    payload_bytes = 0usize,
-                    is_error = true,
-                    "mcp tool call"
-                );
+                if elapsed_ms >= SLOW_OP_WARN_MS {
+                    warn!(
+                        tool = tool_name,
+                        duration_ms = elapsed_ms,
+                        payload_bytes = 0usize,
+                        is_error = true,
+                        "mcp tool call"
+                    );
+                } else {
+                    info!(
+                        tool = tool_name,
+                        duration_ms = elapsed_ms,
+                        payload_bytes = 0usize,
+                        is_error = true,
+                        "mcp tool call"
+                    );
+                }
                 Err(err.into())
             }
         }
