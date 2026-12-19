@@ -1,4 +1,7 @@
+use std::time::Instant;
+
 use feed_rs::model::FeedType;
+use tracing::debug;
 
 use crate::error::{Result, SyndicrateError};
 use crate::security::hash_identifier;
@@ -18,6 +21,7 @@ pub struct ParsedFeed {
 
 /// Parse RSS (0.9x/1.0/2.0), Atom, or JSON Feed bytes into normalized feed metadata and items.
 pub fn parse_feed(bytes: &[u8]) -> Result<ParsedFeed> {
+    let start = Instant::now();
     let feed = feed_rs::parser::parse(bytes)
         .map_err(|e| SyndicrateError::Parse(format!("failed to parse feed: {e}")))?;
 
@@ -129,6 +133,12 @@ pub fn parse_feed(bytes: &[u8]) -> Result<ParsedFeed> {
         }
     };
 
+    debug!(
+        input_bytes = bytes.len(),
+        items = items.len(),
+        duration_ms = start.elapsed().as_millis() as u64,
+        "feed parsed"
+    );
     Ok(ParsedFeed {
         title,
         description,
