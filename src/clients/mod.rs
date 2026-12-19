@@ -4,6 +4,7 @@ pub mod podcastindex;
 
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Instant;
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
@@ -172,13 +173,22 @@ impl FallbackPodcastDirectory {
 impl PodcastDirectory for FallbackPodcastDirectory {
     async fn search(&self, query: &str, max_results: usize) -> Result<PodcastSearchResponse> {
         if let Some(primary) = &self.primary {
+            let primary_start = Instant::now();
             match primary.search(query, max_results).await {
                 Ok(mut resp) => {
+                    debug!(
+                        provider = "podcastindex",
+                        duration_ms = primary_start.elapsed().as_millis() as u64,
+                        result_count = resp.results.len(),
+                        "podcast search primary completed"
+                    );
                     self.telemetry.record_provider_call("podcastindex");
                     if resp.results.len() < max_results {
                         let primary_count = resp.results.len();
+                        let supplement_start = Instant::now();
                         match self.fallback.search(query, max_results).await {
                             Ok(apple_resp) => {
+                                let apple_result_count = apple_resp.results.len();
                                 let mut seen: HashSet<String> = resp
                                     .results
                                     .iter()
@@ -203,13 +213,15 @@ impl PodcastDirectory for FallbackPodcastDirectory {
                                     } else {
                                         "podcastindex+apple".to_string()
                                     };
-                                } else {
-                                    debug!(
-                                        provider = "apple",
-                                        primary_count,
-                                        "apple supplement returned no new unique podcast results"
-                                    );
                                 }
+                                debug!(
+                                    provider = "apple",
+                                    duration_ms = supplement_start.elapsed().as_millis() as u64,
+                                    result_count = apple_result_count,
+                                    primary_count,
+                                    appended,
+                                    "podcast search supplement completed"
+                                );
                             }
                             Err(err) => {
                                 // Never log search query, URLs, or credentials.
@@ -223,6 +235,7 @@ impl PodcastDirectory for FallbackPodcastDirectory {
                                 };
                                 debug!(
                                     provider = "apple",
+                                    duration_ms = supplement_start.elapsed().as_millis() as u64,
                                     error_kind,
                                     primary_count,
                                     "apple supplement failed; returning primary results"
@@ -236,6 +249,7 @@ impl PodcastDirectory for FallbackPodcastDirectory {
                     // Never log search query or credentials.
                     warn!(
                         provider = "podcastindex",
+                        duration_ms = primary_start.elapsed().as_millis() as u64,
                         error = %err,
                         "primary podcast directory failed; falling back to apple"
                     );
@@ -246,15 +260,22 @@ impl PodcastDirectory for FallbackPodcastDirectory {
             self.telemetry.record_provider_fallback();
         }
 
-        let mut resp = self
-            .fallback
-            .search(query, max_results)
-            .await
-            .map_err(|e| {
-                SyndicrateError::ProviderUnavailable(format!(
+        let fallback_start = Instant::now();
+        let mut resp = match self.fallback.search(query, max_results).await {
+            Ok(resp) => resp,
+            Err(e) => {
+                return Err(SyndicrateError::ProviderUnavailable(format!(
                     "podcast search failed on fallback provider: {e}"
-                ))
-            })?;
+                )));
+            }
+        };
+        debug!(
+            provider = "apple",
+            duration_ms = fallback_start.elapsed().as_millis() as u64,
+            result_count = resp.results.len(),
+            fallback_used = true,
+            "podcast search fallback completed"
+        );
         resp.fallback_used = true;
         self.telemetry.record_provider_call("apple");
         Ok(resp)
@@ -270,8 +291,15 @@ impl PodcastDirectory for FallbackPodcastDirectory {
         let Some(primary) = &self.primary else {
             return Ok(None);
         };
+        let start = Instant::now();
         let res = primary.lookup_feed_by_url(url).await;
-        if res.is_ok() {
+        if let Ok(found) = &res {
+            debug!(
+                provider = "podcastindex",
+                duration_ms = start.elapsed().as_millis() as u64,
+                found = found.is_some(),
+                "podcast feed lookup completed"
+            );
             self.telemetry.record_provider_call("podcastindex");
         }
         res
@@ -286,8 +314,16 @@ impl PodcastDirectory for FallbackPodcastDirectory {
         let Some(primary) = &self.primary else {
             return Ok(Vec::new());
         };
+        let start = Instant::now();
         let res = primary.fetch_episodes_by_feed_id(feed_id, since, max).await;
-        if res.is_ok() {
+        if let Ok(results) = &res {
+            debug!(
+                provider = "podcastindex",
+                feed_id,
+                result_count = results.len(),
+                duration_ms = start.elapsed().as_millis() as u64,
+                "podcast episodes fetched"
+            );
             self.telemetry.record_provider_call("podcastindex");
         }
         res
