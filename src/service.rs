@@ -209,15 +209,23 @@ impl SyndicrateService {
         F: FnOnce(&Store) -> Result<T> + Send + 'static,
         T: Send + 'static,
     {
+        let start = Instant::now();
         let store = Arc::clone(&self.store);
-        tokio::task::spawn_blocking(move || {
+        let outcome = tokio::task::spawn_blocking(move || {
             let guard = store
                 .lock()
                 .map_err(|_| SyndicrateError::Store("store mutex poisoned".into()))?;
             f(&guard)
         })
         .await
-        .map_err(|err| SyndicrateError::Store(format!("store worker task failed: {err}")))?
+        .map_err(|err| SyndicrateError::Store(format!("store worker task failed: {err}")))?;
+        let duration_ms = start.elapsed().as_millis() as u64;
+        if duration_ms >= SLOW_OP_WARN_MS || outcome.is_err() {
+            warn!(duration_ms, is_error = outcome.is_err(), "store operation");
+        } else {
+            debug!(duration_ms, is_error = outcome.is_err(), "store operation");
+        }
+        outcome
     }
 
     fn validate_url_with_telemetry(&self, raw: &str) -> Result<String> {

@@ -1,9 +1,11 @@
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
+use std::time::Instant;
 
 use rusqlite::{params, Connection, OptionalExtension};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use tracing::debug;
 
 use crate::clients::{PodcastPerson, PodcastTranscript};
 use crate::error::{Result, SyndicrateError};
@@ -608,6 +610,7 @@ impl Store {
     }
 
     pub fn upsert_items(&self, feed_id: i64, items: &[NewItem], now: i64) -> Result<usize> {
+        let start = Instant::now();
         let tx = self.conn.unchecked_transaction()?;
         let mut count = 0usize;
         {
@@ -684,6 +687,13 @@ impl Store {
             }
         }
         tx.commit()?;
+        debug!(
+            feed_id,
+            input_items = items.len(),
+            upserted = count,
+            duration_ms = start.elapsed().as_millis() as u64,
+            "items upserted"
+        );
         Ok(count)
     }
 
@@ -695,6 +705,7 @@ impl Store {
         since: Option<i64>,
         until: Option<i64>,
     ) -> Result<Vec<ItemRecord>> {
+        let start = Instant::now();
         let limit = limit.min(MAX_PAGE_LIMIT) as i64;
         let offset = offset as i64;
         let since_bound = since.unwrap_or(i64::MIN);
@@ -716,7 +727,16 @@ impl Store {
             params![feed_id, since_bound, until_bound, limit, offset],
             row_to_item,
         )?;
-        Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        let returned = rows.collect::<std::result::Result<Vec<_>, _>>()?;
+        debug!(
+            feed_id,
+            limit,
+            offset,
+            returned = returned.len(),
+            duration_ms = start.elapsed().as_millis() as u64,
+            "items listed"
+        );
+        Ok(returned)
     }
 
     pub fn count_items(
@@ -725,6 +745,7 @@ impl Store {
         since: Option<i64>,
         until: Option<i64>,
     ) -> Result<usize> {
+        let start = Instant::now();
         let since_bound = since.unwrap_or(i64::MIN);
         let until_bound = until.unwrap_or(i64::MAX);
         let count: i64 = self.conn.query_row(
@@ -736,7 +757,14 @@ impl Store {
             params![feed_id, since_bound, until_bound],
             |r| r.get(0),
         )?;
-        Ok(usize::try_from(count).unwrap_or(0))
+        let total = usize::try_from(count).unwrap_or(0);
+        debug!(
+            feed_id,
+            total,
+            duration_ms = start.elapsed().as_millis() as u64,
+            "items counted"
+        );
+        Ok(total)
     }
 
     pub fn list_items_with_total(
@@ -777,6 +805,7 @@ impl Store {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<DigestItem>> {
+        let start = Instant::now();
         let normalized_tag = tag.map(normalize_tag).filter(|t| !t.is_empty());
         let normalized_type = feed_type
             .map(|t| t.trim().to_ascii_lowercase())
@@ -786,7 +815,7 @@ impl Store {
         let since_bound = since.unwrap_or(i64::MIN);
         let until_bound = until.unwrap_or(i64::MAX);
 
-        let raw: Vec<(ItemRecord, String)> = if let Some(t) = normalized_tag {
+        let raw: Vec<(ItemRecord, String)> = if let Some(t) = &normalized_tag {
             let mut stmt = self.conn.prepare(
                 "SELECT i.id, i.feed_id, i.guid, i.title, i.link, i.author, i.summary,
                         i.content_text, i.published_at, i.audio_url, i.audio_mime,
@@ -828,7 +857,17 @@ impl Store {
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
 
-        self.hydrate_digest_items(raw)
+        let results = self.hydrate_digest_items(raw)?;
+        debug!(
+            has_tag = normalized_tag.is_some(),
+            has_feed_type = normalized_type.is_some(),
+            limit,
+            offset,
+            returned = results.len(),
+            duration_ms = start.elapsed().as_millis() as u64,
+            "digest queried"
+        );
+        Ok(results)
     }
 
     pub fn count_digest(
@@ -847,6 +886,7 @@ impl Store {
         since: Option<i64>,
         until: Option<i64>,
     ) -> Result<usize> {
+        let start = Instant::now();
         let normalized_tag = tag.map(normalize_tag).filter(|t| !t.is_empty());
         let normalized_type = feed_type
             .map(|t| t.trim().to_ascii_lowercase())
@@ -854,7 +894,7 @@ impl Store {
         let since_bound = since.unwrap_or(i64::MIN);
         let until_bound = until.unwrap_or(i64::MAX);
 
-        let count: i64 = if let Some(t) = normalized_tag {
+        let count: i64 = if let Some(t) = &normalized_tag {
             self.conn.query_row(
                 "SELECT COUNT(*)
                  FROM items i
@@ -879,7 +919,15 @@ impl Store {
                 |r| r.get(0),
             )?
         };
-        Ok(usize::try_from(count).unwrap_or(0))
+        let total = usize::try_from(count).unwrap_or(0);
+        debug!(
+            has_tag = normalized_tag.is_some(),
+            has_feed_type = normalized_type.is_some(),
+            total,
+            duration_ms = start.elapsed().as_millis() as u64,
+            "digest counted"
+        );
+        Ok(total)
     }
 
     pub fn list_digest_with_total(
@@ -949,6 +997,7 @@ impl Store {
         limit: usize,
         offset: usize,
     ) -> Result<Vec<DigestItem>> {
+        let start = Instant::now();
         let fts_query = sanitize_fts5_query(query)?;
         let normalized_tag = tag.map(normalize_tag).filter(|t| !t.is_empty());
         let normalized_type = feed_type
@@ -961,7 +1010,7 @@ impl Store {
             SearchSort::Newest => "COALESCE(i.published_at, i.cached_at) DESC, bm25(items_fts)",
         };
 
-        let raw: Vec<(ItemRecord, String)> = if let Some(t) = normalized_tag {
+        let raw: Vec<(ItemRecord, String)> = if let Some(t) = &normalized_tag {
             let sql = format!(
                 "SELECT i.id, i.feed_id, i.guid, i.title, i.link, i.author, i.summary,
                         i.content_text, i.published_at, i.audio_url, i.audio_mime,
@@ -1027,8 +1076,19 @@ impl Store {
             )?;
             rows.collect::<std::result::Result<Vec<_>, _>>()?
         };
-
-        self.hydrate_digest_items(raw)
+        let results = self.hydrate_digest_items(raw)?;
+        debug!(
+            has_feed_id = feed_id.is_some(),
+            has_tag = normalized_tag.is_some(),
+            has_feed_type = normalized_type.is_some(),
+            sort = ?sort,
+            limit,
+            offset,
+            returned = results.len(),
+            duration_ms = start.elapsed().as_millis() as u64,
+            "items searched"
+        );
+        Ok(results)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1053,13 +1113,14 @@ impl Store {
         since: Option<i64>,
         until: Option<i64>,
     ) -> Result<usize> {
+        let start = Instant::now();
         let fts_query = sanitize_fts5_query(query)?;
         let normalized_tag = tag.map(normalize_tag).filter(|t| !t.is_empty());
         let normalized_type = feed_type
             .map(|t| t.trim().to_ascii_lowercase())
             .filter(|t| !t.is_empty());
 
-        let count: i64 = if let Some(t) = normalized_tag {
+        let count: i64 = if let Some(t) = &normalized_tag {
             self.conn.query_row(
                 "SELECT COUNT(*)
                  FROM items_fts fts
@@ -1090,7 +1151,16 @@ impl Store {
                 |r| r.get(0),
             )?
         };
-        Ok(usize::try_from(count).unwrap_or(0))
+        let total = usize::try_from(count).unwrap_or(0);
+        debug!(
+            has_feed_id = feed_id.is_some(),
+            has_tag = normalized_tag.is_some(),
+            has_feed_type = normalized_type.is_some(),
+            total,
+            duration_ms = start.elapsed().as_millis() as u64,
+            "search counted"
+        );
+        Ok(total)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1169,6 +1239,7 @@ impl Store {
         cache_key: &str,
         min_cached_at: i64,
     ) -> Result<Option<(String, String, i64)>> {
+        let start = Instant::now();
         let row = self
             .conn
             .query_row(
@@ -1179,6 +1250,11 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
+        debug!(
+            hit = row.is_some(),
+            duration_ms = start.elapsed().as_millis() as u64,
+            "search cache lookup"
+        );
         Ok(row)
     }
 
@@ -1189,6 +1265,7 @@ impl Store {
         payload: &str,
         now: i64,
     ) -> Result<()> {
+        let start = Instant::now();
         self.conn.execute(
             "INSERT INTO search_cache (cache_key, provider, payload, cached_at)
              VALUES (?1, ?2, ?3, ?4)
@@ -1198,6 +1275,10 @@ impl Store {
                  cached_at = excluded.cached_at",
             params![cache_key, provider, payload, now],
         )?;
+        debug!(
+            duration_ms = start.elapsed().as_millis() as u64,
+            "search cache stored"
+        );
         Ok(())
     }
 
@@ -1213,6 +1294,7 @@ impl Store {
         if item_ids.is_empty() {
             return Ok(HashMap::new());
         }
+        let start = Instant::now();
 
         const CHUNK_SIZE: usize = 500;
         let mut results = HashMap::with_capacity(item_ids.len());
@@ -1249,6 +1331,12 @@ impl Store {
             }
         }
 
+        debug!(
+            requested = item_ids.len(),
+            found = results.len(),
+            duration_ms = start.elapsed().as_millis() as u64,
+            "item analyses looked up"
+        );
         Ok(results)
     }
 
@@ -1266,6 +1354,7 @@ impl Store {
         if entries.is_empty() {
             return Ok(0);
         }
+        let start = Instant::now();
 
         let tx = self.conn.unchecked_transaction()?;
         let mut count = 0usize;
@@ -1292,11 +1381,18 @@ impl Store {
             }
         }
         tx.commit()?;
+        debug!(
+            input_entries = entries.len(),
+            stored = count,
+            duration_ms = start.elapsed().as_millis() as u64,
+            "item analyses stored"
+        );
         Ok(count)
     }
 
     /// Evict items and search cache entries older than `cutoff_ts`.
     pub fn purge_expired(&self, cutoff_ts: i64) -> Result<PurgeSummary> {
+        let start = Instant::now();
         let tx = self.conn.unchecked_transaction()?;
         let items_deleted =
             tx.execute("DELETE FROM items WHERE cached_at < ?1", params![cutoff_ts])?;
@@ -1317,6 +1413,12 @@ impl Store {
             params![cutoff_ts],
         )?;
         tx.commit()?;
+        debug!(
+            items_deleted,
+            search_entries_deleted,
+            duration_ms = start.elapsed().as_millis() as u64,
+            "cache purged"
+        );
         Ok(PurgeSummary {
             items_deleted,
             search_entries_deleted,
@@ -1325,6 +1427,7 @@ impl Store {
 
     /// Clear all cached items and search cache while preserving feed subscriptions.
     pub fn purge_all_cache(&self) -> Result<PurgeSummary> {
+        let start = Instant::now();
         let tx = self.conn.unchecked_transaction()?;
         let items_deleted = tx.execute("DELETE FROM items", [])?;
         let search_entries_deleted = tx.execute("DELETE FROM search_cache", [])?;
@@ -1334,6 +1437,12 @@ impl Store {
             [],
         )?;
         tx.commit()?;
+        debug!(
+            items_deleted,
+            search_entries_deleted,
+            duration_ms = start.elapsed().as_millis() as u64,
+            "cache purged"
+        );
         Ok(PurgeSummary {
             items_deleted,
             search_entries_deleted,
@@ -1341,6 +1450,7 @@ impl Store {
     }
 
     pub fn counts(&self) -> Result<StoreCounts> {
+        let start = Instant::now();
         let feeds: i64 = self
             .conn
             .query_row("SELECT COUNT(*) FROM feeds", [], |r| r.get(0))?;
@@ -1353,12 +1463,21 @@ impl Store {
         let cached_analyses: i64 =
             self.conn
                 .query_row("SELECT COUNT(*) FROM item_analyses", [], |r| r.get(0))?;
-        Ok(StoreCounts {
+        let counts = StoreCounts {
             feeds: feeds as u64,
             cached_items: cached_items as u64,
             cached_searches: cached_searches as u64,
             cached_analyses: cached_analyses as u64,
-        })
+        };
+        debug!(
+            feeds = counts.feeds,
+            cached_items = counts.cached_items,
+            cached_searches = counts.cached_searches,
+            cached_analyses = counts.cached_analyses,
+            duration_ms = start.elapsed().as_millis() as u64,
+            "store counts read"
+        );
+        Ok(counts)
     }
 
     fn get_tags(&self, feed_id: i64) -> Result<Vec<String>> {
