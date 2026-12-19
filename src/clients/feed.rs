@@ -1,17 +1,19 @@
 use std::error::Error as StdError;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use reqwest::header::{
     ACCEPT, ETAG, IF_MODIFIED_SINCE, IF_NONE_MATCH, LAST_MODIFIED, LOCATION, USER_AGENT,
 };
 use reqwest::StatusCode;
+use tracing::{debug, warn};
 use url::Url;
 
 use crate::clients::{FeedFetchOutcome, FeedFetcher};
 use crate::error::{Result, SyndicrateError};
-use crate::security::{validate_feed_url, SsrfSafeResolver};
+use crate::security::{redact_url, validate_feed_url, SsrfSafeResolver};
+use crate::telemetry::SLOW_OP_WARN_MS;
 
 const MAX_REDIRECTS: usize = 5;
 
@@ -55,6 +57,9 @@ impl FeedFetcher for ReqwestFeedFetcher {
         etag: Option<&str>,
         last_modified: Option<&str>,
     ) -> Result<FeedFetchOutcome> {
+        let start = Instant::now();
+        let mut redirect_hops = 0usize;
+        let conditional = etag.is_some() || last_modified.is_some();
         let mut current_url: Url = validate_feed_url(url, self.enforce_ssrf)?;
 
         for _ in 0..=MAX_REDIRECTS {
@@ -74,7 +79,21 @@ impl FeedFetcher for ReqwestFeedFetcher {
                 req = req.header(IF_MODIFIED_SINCE, lm);
             }
 
-            let mut resp = req.send().await.map_err(classify_send_error)?;
+            let mut resp = match req.send().await {
+                Ok(resp) => resp,
+                Err(err) => {
+                    let classified = classify_send_error(err);
+                    warn!(
+                        url_ref = %redact_url(current_url.as_str()),
+                        status = 0u16,
+                        duration_ms = start.elapsed().as_millis() as u64,
+                        redirect_hops,
+                        error_kind = classified.error_kind(),
+                        "feed fetch failed"
+                    );
+                    return Err(classified);
+                }
+            };
 
             let status = resp.status();
             if matches!(
@@ -96,6 +115,7 @@ impl FeedFetcher for ReqwestFeedFetcher {
                     SyndicrateError::Network(format!("invalid redirect target: {e}"))
                 })?;
                 current_url = validate_feed_url(next.as_str(), self.enforce_ssrf)?;
+                redirect_hops += 1;
                 continue;
             }
 
@@ -111,6 +131,28 @@ impl FeedFetcher for ReqwestFeedFetcher {
                 .map(|s| s.to_string());
 
             if status == StatusCode::NOT_MODIFIED {
+                let duration_ms = start.elapsed().as_millis() as u64;
+                if duration_ms >= SLOW_OP_WARN_MS {
+                    warn!(
+                        url_ref = %redact_url(current_url.as_str()),
+                        status = status.as_u16(),
+                        body_bytes = 0usize,
+                        redirect_hops,
+                        conditional,
+                        duration_ms,
+                        "feed fetch not modified"
+                    );
+                } else {
+                    debug!(
+                        url_ref = %redact_url(current_url.as_str()),
+                        status = status.as_u16(),
+                        body_bytes = 0usize,
+                        redirect_hops,
+                        conditional,
+                        duration_ms,
+                        "feed fetch not modified"
+                    );
+                }
                 return Ok(FeedFetchOutcome::NotModified {
                     etag: resp_etag,
                     last_modified: resp_last_modified,
@@ -118,6 +160,15 @@ impl FeedFetcher for ReqwestFeedFetcher {
             }
 
             if !status.is_success() {
+                warn!(
+                    url_ref = %redact_url(current_url.as_str()),
+                    status = status.as_u16(),
+                    duration_ms = start.elapsed().as_millis() as u64,
+                    redirect_hops,
+                    conditional,
+                    error_kind = "network",
+                    "feed fetch failed"
+                );
                 return Err(SyndicrateError::Network(format!(
                     "feed host returned HTTP {}",
                     status.as_u16()
@@ -126,6 +177,15 @@ impl FeedFetcher for ReqwestFeedFetcher {
 
             if let Some(content_len) = resp.content_length() {
                 if content_len as usize > self.max_response_bytes {
+                    warn!(
+                        url_ref = %redact_url(current_url.as_str()),
+                        status = status.as_u16(),
+                        duration_ms = start.elapsed().as_millis() as u64,
+                        redirect_hops,
+                        error_kind = "response_too_large",
+                        max_bytes = self.max_response_bytes,
+                        "feed fetch too large"
+                    );
                     return Err(SyndicrateError::ResponseTooLarge {
                         max_bytes: self.max_response_bytes,
                     });
@@ -139,6 +199,15 @@ impl FeedFetcher for ReqwestFeedFetcher {
                 .map_err(|e| SyndicrateError::Network(format!("read feed body: {e}")))?
             {
                 if body.len().saturating_add(chunk.len()) > self.max_response_bytes {
+                    warn!(
+                        url_ref = %redact_url(current_url.as_str()),
+                        status = status.as_u16(),
+                        duration_ms = start.elapsed().as_millis() as u64,
+                        redirect_hops,
+                        error_kind = "response_too_large",
+                        max_bytes = self.max_response_bytes,
+                        "feed fetch too large"
+                    );
                     return Err(SyndicrateError::ResponseTooLarge {
                         max_bytes: self.max_response_bytes,
                     });
@@ -146,6 +215,28 @@ impl FeedFetcher for ReqwestFeedFetcher {
                 body.extend_from_slice(&chunk);
             }
 
+            let duration_ms = start.elapsed().as_millis() as u64;
+            if duration_ms >= SLOW_OP_WARN_MS {
+                warn!(
+                    url_ref = %redact_url(current_url.as_str()),
+                    status = status.as_u16(),
+                    body_bytes = body.len(),
+                    redirect_hops,
+                    conditional,
+                    duration_ms,
+                    "feed fetch completed"
+                );
+            } else {
+                debug!(
+                    url_ref = %redact_url(current_url.as_str()),
+                    status = status.as_u16(),
+                    body_bytes = body.len(),
+                    redirect_hops,
+                    conditional,
+                    duration_ms,
+                    "feed fetch completed"
+                );
+            }
             return Ok(FeedFetchOutcome::Fetched {
                 body,
                 etag: resp_etag,
@@ -154,6 +245,12 @@ impl FeedFetcher for ReqwestFeedFetcher {
             });
         }
 
+        warn!(
+            duration_ms = start.elapsed().as_millis() as u64,
+            redirect_hops,
+            error_kind = "network",
+            "feed fetch too many redirects"
+        );
         Err(SyndicrateError::Network("too many redirects".into()))
     }
 }

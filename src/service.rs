@@ -1330,16 +1330,20 @@ impl SyndicrateService {
         }
 
         let total_start = Instant::now();
-        let fetch_start = Instant::now();
+        let mut lookup_ms = 0u64;
         let (podcastindex_id, lookup_meta) = if let Some(pi_id) = feed.podcastindex_id {
             (pi_id, None)
         } else {
-            match self.directory.lookup_feed_by_url(&feed.url).await {
+            let lookup_start = Instant::now();
+            let lookup_result = self.directory.lookup_feed_by_url(&feed.url).await;
+            lookup_ms = lookup_start.elapsed().as_millis() as u64;
+            match lookup_result {
                 Ok(Some(meta)) => (meta.podcastindex_id, Some(meta)),
                 Ok(None) => return None,
                 Err(err) => {
                     warn!(
                         feed_id = feed.id,
+                        lookup_ms,
                         error = %err,
                         "podcastindex feed lookup failed; falling back to direct RSS fetch"
                     );
@@ -1351,6 +1355,7 @@ impl SyndicrateService {
         let since = feed
             .last_fetched_at
             .map(|ts| ts.saturating_sub(PODCASTINDEX_INCREMENTAL_OVERLAP_SECS));
+        let episodes_start = Instant::now();
         let episodes = match self
             .directory
             .fetch_episodes_by_feed_id(podcastindex_id, since, 100)
@@ -1358,16 +1363,20 @@ impl SyndicrateService {
         {
             Ok(eps) => eps,
             Err(err) => {
+                let episodes_ms = episodes_start.elapsed().as_millis() as u64;
                 warn!(
                     feed_id = feed.id,
                     podcastindex_id,
+                    lookup_ms,
+                    episodes_ms,
                     error = %err,
                     "podcastindex episode fetch failed; falling back to direct RSS fetch"
                 );
                 return None;
             }
         };
-        let fetch_ms = fetch_start.elapsed().as_millis() as u64;
+        let episodes_ms = episodes_start.elapsed().as_millis() as u64;
+        let fetch_ms = lookup_ms + episodes_ms;
         let parse_ms = 0u64;
 
         let now = self.now();
@@ -1430,6 +1439,8 @@ impl SyndicrateService {
                         provider,
                         podcastindex_id,
                         fetch_ms,
+                        lookup_ms,
+                        episodes_ms,
                         parse_ms,
                         store_ms,
                         total_ms,
@@ -1442,6 +1453,8 @@ impl SyndicrateService {
                         provider,
                         podcastindex_id,
                         fetch_ms,
+                        lookup_ms,
+                        episodes_ms,
                         parse_ms,
                         store_ms,
                         total_ms,
@@ -1495,10 +1508,24 @@ impl SyndicrateService {
             Ok(outcome) => outcome,
             Err(err @ SyndicrateError::UnsafeUrl(_)) => {
                 self.telemetry.record_ssrf_block();
+                warn!(
+                    feed_id = feed.id,
+                    provider = "direct",
+                    fetch_ms = fetch_start.elapsed().as_millis() as u64,
+                    error_kind = err.error_kind(),
+                    "feed fetch failed"
+                );
                 return Err(err);
             }
             Err(err) => {
                 self.telemetry.record_network_error();
+                warn!(
+                    feed_id = feed.id,
+                    provider = "direct",
+                    fetch_ms = fetch_start.elapsed().as_millis() as u64,
+                    error_kind = err.error_kind(),
+                    "feed fetch failed"
+                );
                 return Err(err);
             }
         };
