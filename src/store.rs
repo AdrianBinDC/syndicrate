@@ -1373,7 +1373,7 @@ impl Store {
 fn map_feed_url_unique_err(err: rusqlite::Error) -> SyndicrateError {
     match &err {
         rusqlite::Error::SqliteFailure(code, _)
-            if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+            if code.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
         {
             SyndicrateError::Conflict("feed URL is already subscribed".into())
         }

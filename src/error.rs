@@ -40,7 +40,7 @@ impl From<rusqlite::Error> for SyndicrateError {
     fn from(err: rusqlite::Error) -> Self {
         match &err {
             rusqlite::Error::SqliteFailure(code, _)
-                if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
+                if code.extended_code.get() == rusqlite::ffi::SQLITE_CONSTRAINT_UNIQUE =>
             {
                 SyndicrateError::Conflict("a record with that unique key already exists".into())
             }
