@@ -1,4 +1,4 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use reqwest::header::USER_AGENT;
@@ -6,6 +6,7 @@ use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::Value;
 use sha1::{Digest, Sha1};
+use tracing::{debug, warn};
 
 use crate::clients::{
     PodcastDirectory, PodcastEpisode, PodcastFeedLookup, PodcastPerson, PodcastSearchResponse,
@@ -73,8 +74,10 @@ impl PodcastIndexClient {
             .as_secs();
         let auth_hash = compute_auth_hash(&self.api_key, &self.api_secret, unix_secs);
         let url = format!("{}/{}", self.base_url, endpoint.trim_start_matches('/'));
+        let send_start = Instant::now();
 
-        self.client
+        match self
+            .client
             .get(&url)
             .query(query)
             .header(USER_AGENT, &self.user_agent)
@@ -83,7 +86,28 @@ impl PodcastIndexClient {
             .header("Authorization", auth_hash)
             .send()
             .await
-            .map_err(|e| SyndicrateError::Network(format!("podcastindex request failed: {e}")))
+        {
+            Ok(resp) => {
+                debug!(
+                    endpoint,
+                    status = resp.status().as_u16(),
+                    duration_ms = send_start.elapsed().as_millis() as u64,
+                    "podcastindex request completed"
+                );
+                Ok(resp)
+            }
+            Err(e) => {
+                warn!(
+                    endpoint,
+                    duration_ms = send_start.elapsed().as_millis() as u64,
+                    error_kind = "network",
+                    "podcastindex request failed"
+                );
+                Err(SyndicrateError::Network(format!(
+                    "podcastindex request failed: {e}"
+                )))
+            }
+        }
     }
 
     async fn signed_get_json<T: serde::de::DeserializeOwned>(
@@ -360,6 +384,7 @@ fn convert_episode(ep: ApiEpisode) -> PodcastEpisode {
 #[async_trait]
 impl PodcastDirectory for PodcastIndexClient {
     async fn search(&self, query: &str, max_results: usize) -> Result<PodcastSearchResponse> {
+        let start = Instant::now();
         let max_str = max_results.clamp(1, 50).to_string();
         let params = [
             ("q", query.to_string()),
@@ -369,7 +394,7 @@ impl PodcastDirectory for PodcastIndexClient {
         ];
         let body: ApiSearchResponse = self.signed_get_json("search/byterm", &params).await?;
 
-        let results = body
+        let results: Vec<PodcastSearchResult> = body
             .feeds
             .into_iter()
             .filter_map(|f| {
@@ -412,6 +437,11 @@ impl PodcastDirectory for PodcastIndexClient {
             })
             .collect();
 
+        debug!(
+            result_count = results.len(),
+            duration_ms = start.elapsed().as_millis() as u64,
+            "podcastindex search completed"
+        );
         Ok(PodcastSearchResponse {
             provider: "podcastindex".to_string(),
             fallback_used: false,
@@ -424,6 +454,7 @@ impl PodcastDirectory for PodcastIndexClient {
     }
 
     async fn lookup_feed_by_url(&self, url: &str) -> Result<Option<PodcastFeedLookup>> {
+        let start = Instant::now();
         let params = [("url", url.to_string())];
         let resp = self.signed_get("podcasts/byfeedurl", &params).await?;
         let status = resp.status();
@@ -441,7 +472,13 @@ impl PodcastDirectory for PodcastIndexClient {
             .json()
             .await
             .map_err(|e| SyndicrateError::Parse(format!("podcastindex JSON parse failed: {e}")))?;
-        parse_feed_lookup(body)
+        let parsed = parse_feed_lookup(body)?;
+        debug!(
+            found = parsed.is_some(),
+            duration_ms = start.elapsed().as_millis() as u64,
+            "podcastindex feed lookup completed"
+        );
+        Ok(parsed)
     }
 
     async fn fetch_episodes_by_feed_id(
@@ -450,6 +487,7 @@ impl PodcastDirectory for PodcastIndexClient {
         since: Option<i64>,
         max: usize,
     ) -> Result<Vec<PodcastEpisode>> {
+        let start = Instant::now();
         let mut params = vec![
             ("id", feed_id.to_string()),
             ("max", max.clamp(1, 200).to_string()),
@@ -459,7 +497,15 @@ impl PodcastDirectory for PodcastIndexClient {
             params.push(("since", since_ts.to_string()));
         }
         let body: ApiEpisodesResponse = self.signed_get_json("episodes/byfeedid", &params).await?;
-        Ok(body.items.into_iter().map(convert_episode).collect())
+        let episodes: Vec<PodcastEpisode> = body.items.into_iter().map(convert_episode).collect();
+        debug!(
+            feed_id,
+            requested_max = max,
+            result_count = episodes.len(),
+            duration_ms = start.elapsed().as_millis() as u64,
+            "podcastindex episodes fetched"
+        );
+        Ok(episodes)
     }
 }
 
