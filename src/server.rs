@@ -180,8 +180,8 @@ pub struct DigestArgs {
     /// Refresh stale feeds (past freshness TTL) before building the digest (default: true).
     #[serde(default = "default_true")]
     pub refresh_stale: bool,
-    /// When true (with refresh_stale=true), return cached digest items immediately and refresh stale feeds asynchronously in the background (stale-while-revalidate; default: false).
-    #[serde(default)]
+    /// When true (with refresh_stale=true), return cached digest items immediately and refresh stale feeds asynchronously in the background (stale-while-revalidate; default: true).
+    #[serde(default = "default_true")]
     pub background_refresh: bool,
     /// Include item `summary` text on returned items (default: true). Set to false for compact headline/link/timestamp listings.
     #[serde(default = "default_true")]
@@ -231,8 +231,8 @@ pub struct GroupDigestArgs {
     /// Refresh stale feeds (past freshness TTL) before building the digest (default: true).
     #[serde(default = "default_true")]
     pub refresh_stale: bool,
-    /// When true (with refresh_stale=true), return cached digest items immediately and refresh stale feeds asynchronously in the background (stale-while-revalidate; default: false).
-    #[serde(default)]
+    /// When true (with refresh_stale=true), return cached digest items immediately and refresh stale feeds asynchronously in the background (stale-while-revalidate; default: true).
+    #[serde(default = "default_true")]
     pub background_refresh: bool,
     /// Include item `summary` text on returned items (default: true). Set to false for compact headline/link/timestamp listings.
     #[serde(default = "default_true")]

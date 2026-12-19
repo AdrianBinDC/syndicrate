@@ -2267,7 +2267,14 @@ async fn get_digest_emits_mcp_progress_notifications_for_stale_feeds() {
 
     let handle = client
         .send_cancellable_request(
-            ClientRequest::CallToolRequest(Request::new(CallToolRequestParams::new("get_digest"))),
+            ClientRequest::CallToolRequest(Request::new(
+                CallToolRequestParams::new("get_digest").with_arguments(
+                    json!({ "background_refresh": false })
+                        .as_object()
+                        .cloned()
+                        .unwrap(),
+                ),
+            )),
             PeerRequestOptions::no_options(),
         )
         .await
@@ -2501,10 +2508,9 @@ async fn get_digest_background_refresh_returns_immediately_and_populates_cache()
     });
     let client = ().serve(client_io).await.unwrap();
 
-    let swr_args = json!({ "background_refresh": true })
-        .as_object()
-        .cloned()
-        .unwrap();
+    // No background_refresh key: the default (true) must queue the refresh
+    // and return immediately instead of blocking on the slow feed.
+    let swr_args = json!({}).as_object().cloned().unwrap();
     let start = std::time::Instant::now();
     let immediate = extract_tool_json(
         &client
@@ -2516,7 +2522,7 @@ async fn get_digest_background_refresh_returns_immediately_and_populates_cache()
 
     assert!(
         elapsed < Duration::from_millis(250),
-        "expected background_refresh=true to return in <250ms, took {elapsed:?}"
+        "expected default background_refresh to return in <250ms, took {elapsed:?}"
     );
     assert_eq!(immediate["stale_feeds_queued"], 1);
     assert_eq!(immediate["feeds_refreshed"], 0);
