@@ -36,6 +36,25 @@ pub enum SyndicrateError {
 
 pub type Result<T> = std::result::Result<T, SyndicrateError>;
 
+impl SyndicrateError {
+    /// Stable, privacy-safe kind label for log fields; never includes the
+    /// underlying message, which may embed a URL or query.
+    pub fn error_kind(&self) -> &'static str {
+        match self {
+            SyndicrateError::InvalidInput(_) => "invalid_input",
+            SyndicrateError::UnsafeUrl(_) => "unsafe_url",
+            SyndicrateError::NotFound(_) => "not_found",
+            SyndicrateError::Conflict(_) => "conflict",
+            SyndicrateError::Store(_) => "store",
+            SyndicrateError::Network(_) => "network",
+            SyndicrateError::Parse(_) => "parse",
+            SyndicrateError::ProviderUnavailable(_) => "provider_unavailable",
+            SyndicrateError::ResponseTooLarge { .. } => "response_too_large",
+            SyndicrateError::Cancelled => "cancelled",
+        }
+    }
+}
+
 impl From<rusqlite::Error> for SyndicrateError {
     fn from(err: rusqlite::Error) -> Self {
         match &err {

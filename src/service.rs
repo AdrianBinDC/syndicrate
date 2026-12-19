@@ -24,11 +24,10 @@ use crate::store::{
     format_unix_rfc3339, CreateFeedInput, DigestItem, FeedRecord, FetchMetadataUpdate, ItemRecord,
     NewItem, PurgeSummary, SearchSort, Store, UpdateFeedPatch,
 };
-use crate::telemetry::{Telemetry, TelemetrySnapshot};
+use crate::telemetry::{Telemetry, TelemetrySnapshot, SLOW_OP_WARN_MS};
 
 const MAX_CONCURRENT_DIGEST_REFRESHES: usize = 16;
 const PODCASTINDEX_INCREMENTAL_OVERLAP_SECS: i64 = 86_400;
-const SLOW_REFRESH_WARN_MS: u64 = 1_500;
 
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
@@ -1425,7 +1424,7 @@ impl SyndicrateService {
                 let store_ms = store_start.elapsed().as_millis() as u64;
                 let total_ms = total_start.elapsed().as_millis() as u64;
                 let provider = "podcastindex";
-                if total_ms >= SLOW_REFRESH_WARN_MS {
+                if total_ms >= SLOW_OP_WARN_MS {
                     warn!(
                         feed_id,
                         provider,
@@ -1530,7 +1529,7 @@ impl SyndicrateService {
                 .await?;
                 let store_ms = store_start.elapsed().as_millis() as u64;
                 let total_ms = total_start.elapsed().as_millis() as u64;
-                if total_ms >= SLOW_REFRESH_WARN_MS {
+                if total_ms >= SLOW_OP_WARN_MS {
                     warn!(
                         feed_id = feed.id,
                         provider, fetch_ms, parse_ms, store_ms, total_ms, "slow feed refresh"
@@ -1595,7 +1594,7 @@ impl SyndicrateService {
                     .await?;
                 let store_ms = store_start.elapsed().as_millis() as u64;
                 let total_ms = total_start.elapsed().as_millis() as u64;
-                if total_ms >= SLOW_REFRESH_WARN_MS {
+                if total_ms >= SLOW_OP_WARN_MS {
                     warn!(
                         feed_id = feed.id,
                         provider,
