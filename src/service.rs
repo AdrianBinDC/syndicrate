@@ -314,10 +314,22 @@ impl SyndicrateService {
         tag: Option<&str>,
         feed_type: Option<&str>,
     ) -> Result<Vec<FeedRecord>> {
+        let start = Instant::now();
+        let has_tag = tag.is_some();
+        let has_feed_type = feed_type.is_some();
         let tag = tag.map(str::to_string);
         let feed_type = feed_type.map(str::to_string);
-        self.run_store(move |store| store.list_feeds(tag.as_deref(), feed_type.as_deref()))
-            .await
+        let feeds = self
+            .run_store(move |store| store.list_feeds(tag.as_deref(), feed_type.as_deref()))
+            .await?;
+        debug!(
+            has_tag,
+            has_feed_type,
+            feeds_returned = feeds.len(),
+            duration_ms = start.elapsed().as_millis() as u64,
+            "feeds listed"
+        );
+        Ok(feeds)
     }
 
     pub async fn list_tags(&self) -> Result<Vec<String>> {
@@ -376,19 +388,24 @@ impl SyndicrateService {
         until: Option<i64>,
         include_content: bool,
     ) -> Result<PreviewFeedResponse> {
+        let start = Instant::now();
         let validated_url = self.validate_url_with_telemetry(url)?;
         let capped_limit = limit.clamp(1, 50);
         self.telemetry.record_network_fetch();
 
         if self.directory.supports_episode_lookup() {
+            let lookup_start = Instant::now();
             match self.directory.lookup_feed_by_url(&validated_url).await {
                 Ok(Some(meta)) => {
+                    let lookup_ms = lookup_start.elapsed().as_millis() as u64;
+                    let episodes_start = Instant::now();
                     match self
                         .directory
                         .fetch_episodes_by_feed_id(meta.podcastindex_id, since, 100)
                         .await
                     {
                         Ok(episodes) => {
+                            let episodes_ms = episodes_start.elapsed().as_millis() as u64;
                             let mut items: Vec<PreviewItem> = episodes
                                 .into_iter()
                                 .filter(|ep| {
@@ -422,6 +439,16 @@ impl SyndicrateService {
                             items.sort_by_key(|a| std::cmp::Reverse(a.published_at));
                             let total_items = items.len();
                             items.truncate(capped_limit);
+                            debug!(
+                                provider = "podcastindex",
+                                podcastindex_id = meta.podcastindex_id,
+                                lookup_ms,
+                                episodes_ms,
+                                total_items,
+                                items_returned = items.len(),
+                                duration_ms = start.elapsed().as_millis() as u64,
+                                "feed preview completed"
+                            );
                             return Ok(PreviewFeedResponse {
                                 title: meta.title.unwrap_or_else(|| validated_url.clone()),
                                 url: validated_url,
@@ -454,6 +481,7 @@ impl SyndicrateService {
         }
 
         self.telemetry.record_provider_call("direct");
+        let fetch_start = Instant::now();
         let outcome = match self.fetcher.fetch(&validated_url, None, None).await {
             Ok(outcome) => outcome,
             Err(err @ SyndicrateError::UnsafeUrl(_)) => {
@@ -465,6 +493,7 @@ impl SyndicrateService {
                 return Err(err);
             }
         };
+        let fetch_ms = fetch_start.elapsed().as_millis() as u64;
 
         let FeedFetchOutcome::Fetched {
             body, final_url, ..
@@ -475,9 +504,11 @@ impl SyndicrateService {
             ));
         };
 
+        let parse_start = Instant::now();
         let parsed = tokio::task::spawn_blocking(move || parse_feed(&body))
             .await
             .map_err(|err| SyndicrateError::Parse(format!("feed parser task failed: {err}")))??;
+        let parse_ms = parse_start.elapsed().as_millis() as u64;
         let mut items: Vec<PreviewItem> = parsed
             .items
             .into_iter()
@@ -511,6 +542,15 @@ impl SyndicrateService {
         items.sort_by_key(|a| std::cmp::Reverse(a.published_at));
         let total_items = items.len();
         items.truncate(capped_limit);
+        debug!(
+            provider = "direct",
+            fetch_ms,
+            parse_ms,
+            total_items,
+            items_returned = items.len(),
+            duration_ms = start.elapsed().as_millis() as u64,
+            "feed preview completed"
+        );
 
         Ok(PreviewFeedResponse {
             title: parsed.title.unwrap_or_else(|| final_url.clone()),
@@ -551,6 +591,7 @@ impl SyndicrateService {
         force_refresh: bool,
         direct: bool,
     ) -> Result<ReadFeedResponse> {
+        let start = Instant::now();
         self.maybe_evict_expired().await?;
 
         let feed = self.get_feed(feed_id).await?;
@@ -605,6 +646,18 @@ impl SyndicrateService {
             .await?;
 
         let has_more = offset.saturating_add(items.len()) < total;
+        debug!(
+            feed_id,
+            from_cache,
+            not_modified,
+            stale_fallback,
+            limit,
+            offset,
+            total,
+            items_returned = items.len(),
+            duration_ms = start.elapsed().as_millis() as u64,
+            "read feed completed"
+        );
 
         Ok(ReadFeedResponse {
             feed: updated_feed,
@@ -700,6 +753,7 @@ impl SyndicrateService {
         background_refresh: bool,
         progress_tx: Option<tokio::sync::mpsc::UnboundedSender<(usize, usize)>>,
     ) -> Result<DigestResponse> {
+        let start = Instant::now();
         self.maybe_evict_expired().await?;
 
         let feeds = self.list_feeds(tag, feed_type).await?;
@@ -709,6 +763,7 @@ impl SyndicrateService {
         let mut cache_hits = 0usize;
         let mut refresh_errors = 0usize;
 
+        let mut refresh_ms = 0u64;
         if refresh_stale {
             let mut stale_feeds = Vec::new();
             for feed in &feeds {
@@ -732,18 +787,14 @@ impl SyndicrateService {
                     stale_feeds_queued = stale_feeds.len();
                     let svc = self.clone();
                     tokio::spawn(async move {
-                        let (refreshed, errors) =
-                            Self::refresh_stale_feeds_batch(svc, stale_feeds, None).await;
-                        debug!(
-                            feeds_refreshed = refreshed,
-                            refresh_errors = errors,
-                            "completed background digest feed refresh"
-                        );
+                        let _ = Self::refresh_stale_feeds_batch(svc, stale_feeds, None).await;
                     });
                 } else {
+                    let refresh_start = Instant::now();
                     let (refreshed, errors) =
                         Self::refresh_stale_feeds_batch(self.clone(), stale_feeds, progress_tx)
                             .await;
+                    refresh_ms = refresh_start.elapsed().as_millis() as u64;
                     feeds_refreshed = refreshed;
                     refresh_errors = errors;
                 }
@@ -776,6 +827,12 @@ impl SyndicrateService {
             items_returned = items.len(),
             total_items = total,
             has_more,
+            duration_ms = start.elapsed().as_millis() as u64,
+            refresh_ms,
+            limit,
+            offset,
+            has_tag = tag.is_some(),
+            has_feed_type = feed_type.is_some(),
             "built feed digest"
         );
 
@@ -794,6 +851,7 @@ impl SyndicrateService {
     /// Group recent digest items by NER sidecar categories or entities, with SQLite-backed
     /// analysis caching to avoid re-analyzing unchanged content.
     pub async fn group_digest(&self, req: GroupDigestRequest) -> Result<GroupedDigestResponse> {
+        let start = Instant::now();
         let enricher = self.enricher.as_ref().ok_or_else(|| {
             SyndicrateError::ProviderUnavailable(
                 "NER sidecar is not configured; set SYNDICRATE_NER_URL and start the ner-cpu or ner-gpu Docker Compose profile".into(),
@@ -857,7 +915,17 @@ impl SyndicrateService {
             ));
         }
 
+        // Category mode: append the reserved reject label so GLiNER has an off-topic escape hatch.
+        let sidecar_categories: Vec<String> = if categories.is_empty() {
+            Vec::new()
+        } else {
+            let mut v = categories.clone();
+            v.push(ner::REJECT_CATEGORY.to_string());
+            v
+        };
+
         // Fetch digest items (refreshes stale feeds).
+        let digest_start = Instant::now();
         let digest = self
             .get_digest_filtered(
                 req.tag.as_deref(),
@@ -871,14 +939,24 @@ impl SyndicrateService {
                 None,
             )
             .await?;
+        let digest_ms = digest_start.elapsed().as_millis() as u64;
 
         if digest.items.is_empty() {
+            let grouping_mode = if categories.is_empty() {
+                "entity"
+            } else {
+                "category"
+            };
+            debug!(
+                grouping_mode,
+                total_in_window = digest.total,
+                items_analyzed = 0,
+                analysis_cache_hits = 0,
+                duration_ms = start.elapsed().as_millis() as u64,
+                "group digest completed"
+            );
             return Ok(GroupedDigestResponse {
-                grouping_mode: if categories.is_empty() {
-                    "entity".to_string()
-                } else {
-                    "category".to_string()
-                },
+                grouping_mode: grouping_mode.to_string(),
                 model: String::new(),
                 feeds_checked: digest.feeds_checked,
                 feeds_refreshed: digest.feeds_refreshed,
@@ -895,7 +973,7 @@ impl SyndicrateService {
 
         // Compute schema hash and per-item analysis text + content hash.
         let schema_hash = ner::compute_schema_hash(
-            &categories,
+            &sidecar_categories,
             &entity_types,
             multi_label,
             threshold,
@@ -912,10 +990,12 @@ impl SyndicrateService {
             texts.iter().map(|t| ner::compute_content_hash(t)).collect();
 
         // Look up cached analyses.
+        let cache_lookup_start = Instant::now();
         let schema_hash_for_lookup = schema_hash.clone();
         let cached = self
             .run_store(move |store| store.get_item_analyses(&item_ids, &schema_hash_for_lookup))
             .await?;
+        let cache_lookup_ms = cache_lookup_start.elapsed().as_millis() as u64;
 
         // Partition into cache hits and misses, preserving original digest index.
         let mut grouped_items: Vec<(usize, GroupedDigestItem)> =
@@ -957,6 +1037,7 @@ impl SyndicrateService {
         // Call sidecar for cache misses.
         let model: String;
         let mut items_analyzed = 0usize;
+        let mut ner_ms: u64 = 0;
 
         if !miss_indices.is_empty() {
             let miss_texts: Vec<String> = miss_indices.iter().map(|&i| texts[i].clone()).collect();
@@ -967,18 +1048,25 @@ impl SyndicrateService {
 
             let analyze_req = AnalyzeRequest {
                 texts: miss_texts,
-                categories: categories.clone(),
+                categories: sidecar_categories.clone(),
                 multi_label,
                 entity_types: entity_types.clone(),
                 threshold,
                 classification_threshold,
             };
 
-            let start = Instant::now();
+            let ner_start = Instant::now();
             let analyze_resp = match enricher.analyze(&analyze_req).await {
                 Ok(resp) => resp,
                 Err(err) => {
-                    let elapsed_ms = start.elapsed().as_millis() as u64;
+                    let elapsed_ms = ner_start.elapsed().as_millis() as u64;
+                    ner_ms = elapsed_ms;
+                    warn!(
+                        duration_ms = ner_ms,
+                        miss_count = miss_indices.len(),
+                        cache_hits = cache_hit_count,
+                        "ner analyze failed"
+                    );
                     self.telemetry.record_ner_batch(
                         miss_indices.len() as u64,
                         cache_hit_count as u64,
@@ -988,7 +1076,8 @@ impl SyndicrateService {
                     return Err(err);
                 }
             };
-            let elapsed_ms = start.elapsed().as_millis() as u64;
+            let elapsed_ms = ner_start.elapsed().as_millis() as u64;
+            ner_ms = elapsed_ms;
             if analyze_resp.results.len() != miss_indices.len() {
                 self.telemetry.record_ner_batch(
                     miss_indices.len() as u64,
@@ -1058,22 +1147,49 @@ impl SyndicrateService {
 
         // Preserve original chronological digest order deterministically.
         grouped_items.sort_by_key(|(idx, _)| *idx);
-        let final_grouped: Vec<GroupedDigestItem> =
+        let mut final_grouped: Vec<GroupedDigestItem> =
             grouped_items.into_iter().map(|(_, item)| item).collect();
 
+        // Strip the reserved reject label so items that only matched it fall into
+        // "Uncategorized" via group_by_categories' existing fallback.
+        if !categories.is_empty() {
+            for item in &mut final_grouped {
+                item.categories.retain(|c| c.label != ner::REJECT_CATEGORY);
+            }
+        }
+
         // Group by categories or entities.
+        let grouping_start = Instant::now();
         let groups = if !categories.is_empty() {
             ner::group_by_categories(final_grouped, multi_label, classification_threshold)
         } else {
             ner::group_by_entities(final_grouped)
         };
+        let grouping_ms = grouping_start.elapsed().as_millis() as u64;
+        let grouping_mode = if categories.is_empty() {
+            "entity"
+        } else {
+            "category"
+        };
+        debug!(
+            grouping_mode,
+            feeds_checked = digest.feeds_checked,
+            total_in_window = digest.total,
+            items_analyzed,
+            analysis_cache_hits = cache_hit_count,
+            miss_count = miss_indices.len(),
+            category_count = categories.len(),
+            entity_type_count = entity_types.len(),
+            digest_ms,
+            cache_lookup_ms,
+            ner_ms,
+            grouping_ms,
+            duration_ms = start.elapsed().as_millis() as u64,
+            "group digest completed"
+        );
 
         Ok(GroupedDigestResponse {
-            grouping_mode: if categories.is_empty() {
-                "entity".to_string()
-            } else {
-                "category".to_string()
-            },
+            grouping_mode: grouping_mode.to_string(),
             model,
             feeds_checked: digest.feeds_checked,
             feeds_refreshed: digest.feeds_refreshed,
@@ -1093,6 +1209,7 @@ impl SyndicrateService {
         stale_feeds: Vec<FeedRecord>,
         progress_tx: Option<tokio::sync::mpsc::UnboundedSender<(usize, usize)>>,
     ) -> (usize, usize) {
+        let start = Instant::now();
         let total = stale_feeds.len();
         let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_DIGEST_REFRESHES));
         let mut join_set = JoinSet::new();
@@ -1130,6 +1247,18 @@ impl SyndicrateService {
             if let Some(tx) = &progress_tx {
                 let _ = tx.send((completed, total));
             }
+        }
+        let duration_ms = start.elapsed().as_millis() as u64;
+        if duration_ms >= SLOW_OP_WARN_MS {
+            warn!(
+                feeds = total,
+                feeds_refreshed, refresh_errors, duration_ms, "digest batch refresh completed"
+            );
+        } else {
+            debug!(
+                feeds = total,
+                feeds_refreshed, refresh_errors, duration_ms, "digest batch refresh completed"
+            );
         }
         (feeds_refreshed, refresh_errors)
     }
@@ -1195,24 +1324,41 @@ impl SyndicrateService {
         limit: usize,
         offset: usize,
     ) -> Result<(Vec<DigestItem>, usize)> {
+        let start = Instant::now();
         self.maybe_evict_expired().await?;
+        let has_tag = tag.is_some();
+        let has_feed_type = feed_type.is_some();
         let query = query.to_string();
         let tag = tag.map(str::to_string);
         let feed_type = feed_type.map(str::to_string);
-        self.run_store(move |store| {
-            store.search_items_filtered_with_total(
-                &query,
-                feed_id,
-                tag.as_deref(),
-                feed_type.as_deref(),
-                since,
-                until,
-                sort,
-                limit,
-                offset,
-            )
-        })
-        .await
+        let (items, total) = self
+            .run_store(move |store| {
+                store.search_items_filtered_with_total(
+                    &query,
+                    feed_id,
+                    tag.as_deref(),
+                    feed_type.as_deref(),
+                    since,
+                    until,
+                    sort,
+                    limit,
+                    offset,
+                )
+            })
+            .await?;
+        debug!(
+            has_feed_id = feed_id.is_some(),
+            has_tag,
+            has_feed_type,
+            sort = ?sort,
+            limit,
+            offset,
+            total,
+            items_returned = items.len(),
+            duration_ms = start.elapsed().as_millis() as u64,
+            "search items completed"
+        );
+        Ok((items, total))
     }
 
     /// Search for podcasts using PodcastIndex (default) with automatic fallback to Apple iTunes Search API.
@@ -1222,6 +1368,7 @@ impl SyndicrateService {
         max_results: usize,
         force_refresh: bool,
     ) -> Result<PodcastSearchToolResponse> {
+        let start = Instant::now();
         let trimmed = query.trim();
         if trimmed.is_empty() {
             return Err(SyndicrateError::InvalidInput(
@@ -1249,6 +1396,13 @@ impl SyndicrateService {
             if let Some((_provider, payload, _ts)) = cached {
                 if let Ok(resp) = serde_json::from_str::<PodcastSearchResponse>(&payload) {
                     self.telemetry.record_cache_hit();
+                    debug!(
+                        from_cache = true,
+                        provider = resp.provider,
+                        result_count = resp.results.len(),
+                        duration_ms = start.elapsed().as_millis() as u64,
+                        "podcast search completed"
+                    );
                     return Ok(PodcastSearchToolResponse {
                         provider: resp.provider,
                         fallback_used: resp.fallback_used,
@@ -1269,6 +1423,14 @@ impl SyndicrateService {
             .await?;
         }
 
+        debug!(
+            from_cache = false,
+            provider = resp.provider,
+            fallback_used = resp.fallback_used,
+            result_count = resp.results.len(),
+            duration_ms = start.elapsed().as_millis() as u64,
+            "podcast search completed"
+        );
         Ok(PodcastSearchToolResponse {
             provider: resp.provider,
             fallback_used: resp.fallback_used,
@@ -1304,6 +1466,7 @@ impl SyndicrateService {
 
     /// Run scheduled retention eviction without clearing active feed subscriptions.
     pub async fn evict_expired_internal(&self) -> Result<PurgeSummary> {
+        let start = Instant::now();
         let now = self.now();
         let cutoff = now.saturating_sub(self.config.retention_secs());
         let summary = self
@@ -1316,7 +1479,15 @@ impl SyndicrateService {
             info!(
                 items_deleted = summary.items_deleted,
                 search_entries_deleted = summary.search_entries_deleted,
+                duration_ms = start.elapsed().as_millis() as u64,
                 "evicted expired cache entries"
+            );
+        } else {
+            debug!(
+                items_deleted = summary.items_deleted,
+                search_entries_deleted = summary.search_entries_deleted,
+                duration_ms = start.elapsed().as_millis() as u64,
+                "eviction ran with nothing to delete"
             );
         }
         Ok(summary)
