@@ -11,6 +11,9 @@ use tracing_subscriber::EnvFilter;
 
 use crate::store::StoreCounts;
 
+/// Duration at or above which a per-operation log is emitted at `warn!` instead of `debug!`/`info!`.
+pub(crate) const SLOW_OP_WARN_MS: u64 = 1_500;
+
 /// Initialize structured logging strictly on `stderr` so MCP `stdio` frames on `stdout` are never corrupted.
 pub fn init_logging(log_format: &str) {
     let filter = EnvFilter::try_from_default_env()

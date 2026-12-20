@@ -68,6 +68,11 @@ async fn main() -> anyhow::Result<()> {
     info!(
         bind = %cli.bind,
         auth_enabled = auth_token.is_some(),
+        model_variant = %cli.model_variant.clone().unwrap_or_default(),
+        batch_size = cli.batch_size,
+        max_words = cli.max_words,
+        max_queued = cli.max_queued,
+        cuda = cli.cuda,
         "starting syndicrate-ner sidecar"
     );
 

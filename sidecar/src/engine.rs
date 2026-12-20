@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::time::Instant;
 
 use candle_core::{DType, Device};
 use gliner_rs::model_path::{self, VariantDef};
@@ -291,6 +292,7 @@ impl BatchAnalyzer for GlinerEngine {
     }
 
     fn analyze_batch(&self, req: &AnalyzeRequest) -> anyhow::Result<Vec<ItemAnalysisResult>> {
+        let start = Instant::now();
         let mut schema = Schema::new();
         if !req.entity_types.is_empty() {
             schema = schema.entities(req.entity_types.iter().map(String::as_str));
@@ -313,14 +315,37 @@ impl BatchAnalyzer for GlinerEngine {
         };
 
         let mut results = Vec::with_capacity(req.texts.len());
-        for chunk in req.texts.chunks(self.batch_size) {
+        for (chunk_index, chunk) in req.texts.chunks(self.batch_size).enumerate() {
             let refs: Vec<&str> = chunk.iter().map(String::as_str).collect();
-            let raw_values: Vec<serde_json::Value> =
-                self.model.extract_batch(&refs, &schema, &opts)?;
+            let chunk_start = Instant::now();
+            let raw_values = match self.model.extract_batch(&refs, &schema, &opts) {
+                Ok(values) => values,
+                Err(err) => {
+                    tracing::warn!(
+                        text_count = req.texts.len(),
+                        duration_ms = start.elapsed().as_millis() as u64,
+                        "analyze batch failed"
+                    );
+                    return Err(err);
+                }
+            };
+            tracing::debug!(
+                chunk_index,
+                chunk_size = chunk.len(),
+                duration_ms = chunk_start.elapsed().as_millis() as u64,
+                "analyze chunk completed"
+            );
             for val in &raw_values {
                 results.push(parse_extract_value(val, req.classification_threshold));
             }
         }
+        tracing::debug!(
+            text_count = req.texts.len(),
+            result_count = results.len(),
+            batch_size = self.batch_size,
+            duration_ms = start.elapsed().as_millis() as u64,
+            "analyze batch completed"
+        );
 
         Ok(results)
     }

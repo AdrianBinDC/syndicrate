@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::{
     extract::{Request, State},
@@ -15,7 +16,7 @@ use axum::{
 use rmcp::transport::streamable_http_server::{
     session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService,
 };
-use tracing::{error, info};
+use tracing::{debug, error, info};
 
 use crate::security::constant_time_eq;
 use crate::server::SyndicrateServer;
@@ -136,6 +137,7 @@ async fn bearer_auth_middleware(
     request: Request,
     next: Next,
 ) -> Response {
+    let start = Instant::now();
     let authorized = request
         .headers()
         .get(AUTHORIZATION)
@@ -155,6 +157,11 @@ async fn bearer_auth_middleware(
             }
         })
         .unwrap_or(false);
+    debug!(
+        authorized,
+        duration_ms = start.elapsed().as_millis() as u64,
+        "mcp auth check"
+    );
 
     if authorized {
         next.run(request).await

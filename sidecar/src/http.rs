@@ -12,7 +12,7 @@ use axum::{
     routing::post,
     Json, Router,
 };
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
 use crate::engine::{AnalyzeRequest, AnalyzeResponse, BatchAnalyzer};
 
@@ -126,11 +126,16 @@ async fn health_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse
 }
 
 async fn analyze_handler(State(state): State<Arc<AppState>>, request: Request) -> Response {
+    let start = Instant::now();
     // Parse request body.
     let body = match axum::body::to_bytes(request.into_body(), 10 * 1024 * 1024).await {
         Ok(bytes) => bytes,
         Err(err) => {
-            error!(error = %err, "failed to read request body");
+            error!(
+                error = %err,
+                duration_ms = start.elapsed().as_millis() as u64,
+                "failed to read request body"
+            );
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(serde_json::json!({ "error": "failed to read request body" })),
@@ -142,6 +147,12 @@ async fn analyze_handler(State(state): State<Arc<AppState>>, request: Request) -
     let req: AnalyzeRequest = match serde_json::from_slice(&body) {
         Ok(req) => req,
         Err(err) => {
+            warn!(
+                duration_ms = start.elapsed().as_millis() as u64,
+                request_bytes = body.len(),
+                error_kind = "invalid_request",
+                "analyze request invalid"
+            );
             return (
                 StatusCode::UNPROCESSABLE_ENTITY,
                 Json(serde_json::json!({ "error": format!("invalid request: {err}") })),
@@ -152,6 +163,15 @@ async fn analyze_handler(State(state): State<Arc<AppState>>, request: Request) -
 
     // Validate request.
     if let Err(msg) = validate_request(&req) {
+        warn!(
+            duration_ms = start.elapsed().as_millis() as u64,
+            text_count = req.texts.len(),
+            category_count = req.categories.len(),
+            entity_type_count = req.entity_types.len(),
+            error_kind = "invalid_request",
+            reason = msg,
+            "analyze request invalid"
+        );
         return (
             StatusCode::UNPROCESSABLE_ENTITY,
             Json(serde_json::json!({ "error": msg })),
@@ -163,6 +183,12 @@ async fn analyze_handler(State(state): State<Arc<AppState>>, request: Request) -
     let _permit = match state.semaphore.clone().try_acquire_owned() {
         Ok(permit) => permit,
         Err(_) => {
+            warn!(
+                duration_ms = start.elapsed().as_millis() as u64,
+                text_count = req.texts.len(),
+                error_kind = "queue_full",
+                "analyze queue full"
+            );
             return (
                 StatusCode::TOO_MANY_REQUESTS,
                 [(RETRY_AFTER, "1"), (CONTENT_TYPE, "application/json")],
@@ -178,16 +204,23 @@ async fn analyze_handler(State(state): State<Arc<AppState>>, request: Request) -
     // Run inference in a blocking task.
     let analyzer = Arc::clone(&state.analyzer);
     let req_clone = req.clone();
-    let start = Instant::now();
+    let inference_start = Instant::now();
 
     let result = tokio::task::spawn_blocking(move || analyzer.analyze_batch(&req_clone)).await;
 
-    let duration_ms = start.elapsed().as_millis() as u64;
+    let duration_ms = inference_start.elapsed().as_millis() as u64;
+    let total_ms = start.elapsed().as_millis() as u64;
 
     let results = match result {
         Ok(Ok(results)) => results,
         Ok(Err(err)) => {
-            error!(error = %err, "inference failed");
+            error!(
+                error = %err,
+                duration_ms,
+                total_ms,
+                text_count = req.texts.len(),
+                "inference failed"
+            );
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 [(CONTENT_TYPE, "application/json")],
@@ -196,7 +229,13 @@ async fn analyze_handler(State(state): State<Arc<AppState>>, request: Request) -
                 .into_response();
         }
         Err(err) => {
-            error!(error = %err, "inference task panicked");
+            error!(
+                error = %err,
+                duration_ms,
+                total_ms,
+                text_count = req.texts.len(),
+                "inference task panicked"
+            );
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 [(CONTENT_TYPE, "application/json")],
@@ -211,6 +250,10 @@ async fn analyze_handler(State(state): State<Arc<AppState>>, request: Request) -
         text_count = req.texts.len(),
         result_count = results.len(),
         duration_ms = duration_ms,
+        total_ms,
+        request_bytes = body.len(),
+        category_count = req.categories.len(),
+        entity_type_count = req.entity_types.len(),
         "analyze completed"
     );
 
@@ -232,8 +275,9 @@ fn validate_request(req: &AnalyzeRequest) -> Result<(), &'static str> {
     if req.categories.is_empty() && req.entity_types.is_empty() {
         return Err("at least one of categories or entity_types must be non-empty");
     }
-    if req.categories.len() > 32 {
-        return Err("categories must have at most 32 items");
+    // 33 = 32 user categories (main-crate cap) + 1 reserved reject label appended by the service.
+    if req.categories.len() > 33 {
+        return Err("categories must have at most 33 items");
     }
     if req.entity_types.len() > 16 {
         return Err("entity_types must have at most 16 items");

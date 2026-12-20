@@ -1,8 +1,9 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use reqwest::header::USER_AGENT;
 use serde::Deserialize;
+use tracing::{debug, warn};
 
 use crate::clients::{PodcastDirectory, PodcastSearchResponse, PodcastSearchResult};
 use crate::error::{Result, SyndicrateError};
@@ -52,10 +53,11 @@ struct ItunesPodcast {
 #[async_trait]
 impl PodcastDirectory for ApplePodcastsClient {
     async fn search(&self, query: &str, max_results: usize) -> Result<PodcastSearchResponse> {
+        let start = Instant::now();
         let url = format!("{}/search", self.base_url);
         let limit_str = max_results.clamp(1, 50).to_string();
 
-        let resp = self
+        let resp = match self
             .client
             .get(&url)
             .query(&[
@@ -67,21 +69,48 @@ impl PodcastDirectory for ApplePodcastsClient {
             .header(USER_AGENT, &self.user_agent)
             .send()
             .await
-            .map_err(|e| SyndicrateError::Network(format!("apple search request failed: {e}")))?;
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                warn!(
+                    duration_ms = start.elapsed().as_millis() as u64,
+                    error_kind = "network",
+                    "apple search failed"
+                );
+                return Err(SyndicrateError::Network(format!(
+                    "apple search request failed: {e}"
+                )));
+            }
+        };
 
         if !resp.status().is_success() {
+            warn!(
+                status = resp.status().as_u16(),
+                duration_ms = start.elapsed().as_millis() as u64,
+                error_kind = "provider_unavailable",
+                "apple search failed"
+            );
             return Err(SyndicrateError::ProviderUnavailable(format!(
                 "apple podcast search returned HTTP {}",
                 resp.status().as_u16()
             )));
         }
 
-        let body: ItunesSearchResponse = resp
-            .json()
-            .await
-            .map_err(|e| SyndicrateError::Parse(format!("apple JSON parse failed: {e}")))?;
+        let body: ItunesSearchResponse = match resp.json().await {
+            Ok(body) => body,
+            Err(e) => {
+                warn!(
+                    duration_ms = start.elapsed().as_millis() as u64,
+                    error_kind = "parse",
+                    "apple search failed"
+                );
+                return Err(SyndicrateError::Parse(format!(
+                    "apple JSON parse failed: {e}"
+                )));
+            }
+        };
 
-        let results = body
+        let results: Vec<PodcastSearchResult> = body
             .results
             .into_iter()
             .filter_map(|p| {
@@ -114,6 +143,11 @@ impl PodcastDirectory for ApplePodcastsClient {
             })
             .collect();
 
+        debug!(
+            result_count = results.len(),
+            duration_ms = start.elapsed().as_millis() as u64,
+            "apple search completed"
+        );
         Ok(PodcastSearchResponse {
             provider: "apple".to_string(),
             fallback_used: false,

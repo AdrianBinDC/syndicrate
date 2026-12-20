@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use tracing::{debug, warn};
 
 use crate::error::{Result, SyndicrateError};
 use crate::store::ItemRecord;
@@ -170,28 +171,79 @@ impl HttpGlinerEnricher {
 #[async_trait]
 impl ItemEnricher for HttpGlinerEnricher {
     async fn health(&self) -> Result<NerHealth> {
+        let start = Instant::now();
         let url = format!("{}/health", self.base_url);
-        let resp = self.send(self.client.get(&url)).await?;
-        let body: NerHealth = resp
-            .json()
-            .await
-            .map_err(|e| SyndicrateError::Parse(format!("NER health JSON parse failed: {e}")))?;
-        Ok(body)
+        let result: Result<NerHealth> = async {
+            let resp = self.send(self.client.get(&url)).await?;
+            resp.json()
+                .await
+                .map_err(|e| SyndicrateError::Parse(format!("NER health JSON parse failed: {e}")))
+        }
+        .await;
+        match result {
+            Ok(body) => {
+                debug!(
+                    duration_ms = start.elapsed().as_millis() as u64,
+                    "ner health completed"
+                );
+                Ok(body)
+            }
+            Err(err) => {
+                warn!(
+                    duration_ms = start.elapsed().as_millis() as u64,
+                    error_kind = err.error_kind(),
+                    "ner health failed"
+                );
+                Err(err)
+            }
+        }
     }
 
     async fn analyze(&self, req: &AnalyzeRequest) -> Result<AnalyzeResponse> {
+        let start = Instant::now();
+        let text_count = req.texts.len();
+        let category_count = req.categories.len();
+        let entity_type_count = req.entity_types.len();
         let url = format!("{}/v1/analyze", self.base_url);
-        let resp = self.send(self.client.post(&url).json(req)).await?;
-        let body: AnalyzeResponse = resp
-            .json()
-            .await
-            .map_err(|e| SyndicrateError::Parse(format!("NER analyze JSON parse failed: {e}")))?;
-        Ok(body)
+        let result: Result<AnalyzeResponse> = async {
+            let resp = self.send(self.client.post(&url).json(req)).await?;
+            resp.json()
+                .await
+                .map_err(|e| SyndicrateError::Parse(format!("NER analyze JSON parse failed: {e}")))
+        }
+        .await;
+        match result {
+            Ok(body) => {
+                debug!(
+                    text_count,
+                    category_count,
+                    entity_type_count,
+                    result_count = body.results.len(),
+                    duration_ms = start.elapsed().as_millis() as u64,
+                    sidecar_duration_ms = body.duration_ms,
+                    "ner analyze completed"
+                );
+                Ok(body)
+            }
+            Err(err) => {
+                warn!(
+                    text_count,
+                    duration_ms = start.elapsed().as_millis() as u64,
+                    error_kind = err.error_kind(),
+                    "ner analyze failed"
+                );
+                Err(err)
+            }
+        }
     }
 }
 
 /// Default zero-shot entity types used when the caller omits `entity_types`.
 pub const DEFAULT_ENTITY_TYPES: &[&str] = &["organization", "product", "technology", "person"];
+/// Reserved reject category appended to user categories in category mode so off-topic items
+/// fall into "Uncategorized" instead of being absorbed by the nearest topic at high confidence.
+/// Never surfaced as a group label.
+pub const REJECT_CATEGORY: &str = "General News / Not Relevant";
 
 /// Maximum characters of title + summary sent to the sidecar for analysis.
 const MAX_ANALYSIS_CHARS: usize = 1_200;

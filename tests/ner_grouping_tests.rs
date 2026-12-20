@@ -217,6 +217,103 @@ async fn dynamic_single_label_categories_grouping_with_uncategorized_and_cache_h
 }
 
 #[tokio::test]
+async fn reject_category_items_fall_into_uncategorized_not_a_topic_bucket() {
+    let ner_server = MockServer::start().await;
+    let feed_server = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path("/feed.xml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(RSS_FEED))
+        .mount(&feed_server)
+        .await;
+
+    // Digest is newest-first, so sidecar results map: [0]->ner-003, [1]->ner-002, [2]->ner-001.
+    // ner-001 is off-topic and gets only the reserved reject label; the others get real topics.
+    Mock::given(method("POST"))
+        .and(path("/v1/analyze"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "model": "fastino/gliner2.5-multi-v1",
+            "device": "cpu",
+            "duration_ms": 42,
+            "results": [
+                {
+                    "categories": [{"label": "Security", "confidence": 0.9}],
+                    "entities": []
+                },
+                {
+                    "categories": [{"label": "AI & Hardware", "confidence": 0.94}],
+                    "entities": [{"text": "NVIDIA", "label": "organization", "confidence": 0.95}]
+                },
+                {
+                    "categories": [{"label": syndicrate::ner::REJECT_CATEGORY, "confidence": 0.97}],
+                    "entities": []
+                }
+            ]
+        })))
+        .expect(1)
+        .mount(&ner_server)
+        .await;
+
+    let clock = Arc::new(AtomicI64::new(1_796_700_000));
+    let (service, _tel) = build_test_service("http://127.0.0.1:1".to_string(), Arc::clone(&clock));
+    let enricher = HttpGlinerEnricher::new(ner_server.uri(), None, 5).unwrap();
+    let service = service.with_enricher(Arc::new(enricher));
+
+    let feed_url = format!("{}/feed.xml", feed_server.uri());
+    seed_feed(&service, &feed_url).await;
+
+    let req = syndicrate::service::GroupDigestRequest {
+        tag: None,
+        feed_type: None,
+        since: None,
+        until: None,
+        limit: 50,
+        offset: 0,
+        categories: Some(vec!["AI & Hardware".to_string(), "Security".to_string()]),
+        multi_label: false,
+        entity_types: None,
+        threshold: None,
+        classification_threshold: None,
+        refresh_stale: false,
+        background_refresh: false,
+    };
+
+    let resp = service.group_digest(req).await.unwrap();
+    assert_eq!(resp.grouping_mode, "category");
+    assert_eq!(resp.items_analyzed, 3);
+
+    // The reserved reject label must never surface as a group label.
+    let labels: Vec<&str> = resp.groups.iter().map(|g| g.label.as_str()).collect();
+    assert!(!labels.contains(&syndicrate::ner::REJECT_CATEGORY));
+
+    // The item that only matched the reject label lands in Uncategorized.
+    let uncategorized = resp
+        .groups
+        .iter()
+        .find(|g| g.label == "Uncategorized")
+        .expect("Uncategorized group");
+    assert_eq!(uncategorized.item_count, 1);
+    assert_eq!(uncategorized.items[0].item.guid, "ner-001");
+
+    // Real topics still route to their own buckets.
+    let ai = resp
+        .groups
+        .iter()
+        .find(|g| g.label == "AI & Hardware")
+        .expect("AI & Hardware group");
+    assert_eq!(ai.item_count, 1);
+    assert_eq!(ai.items[0].item.guid, "ner-002");
+
+    let security = resp
+        .groups
+        .iter()
+        .find(|g| g.label == "Security")
+        .expect("Security group");
+    assert_eq!(security.item_count, 1);
+    assert_eq!(security.items[0].item.guid, "ner-003");
+}
+
+#[tokio::test]
 async fn changing_categories_triggers_new_schema_hash_without_clobbering_cache() {
     let ner_server1 = MockServer::start().await;
     let ner_server2 = MockServer::start().await;

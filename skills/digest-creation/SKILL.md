@@ -83,6 +83,8 @@ Two grouping modes:
 1. **Dynamic categories** — pass `categories` with your own zero-shot labels (e.g. `["AI & Hardware", "Security", "Markets"]`). Each item is bucketed into its best-matching category; items scoring below `classification_threshold` (default `0.35`) land in `"Uncategorized"`. Set `multi_label: true` to allow an item in multiple buckets.
 2. **Entity auto-clustering** — omit `categories`. The sidecar extracts entities (default types: `organization`, `product`, `technology`, `person`; narrow with `entity_types`) and items are clustered by shared entities. Tune extraction sensitivity with `threshold` (default `0.45`).
 
+Choose by intent: **dynamic categories** sub-bucket an already-filtered set by topic; use **entity auto-clustering** when the goal is merging one story across many feeds, since single-label category mode classifies each item independently and splits one story across buckets.
+
 The response contains `groups[]`, each with `label`, `grouping_basis` (`"category"` or `"entity"`), `item_count`, aggregated `top_entities`, and the grouped `items`. Analyses are cached in SQLite by schema + content hash, so repeated calls over unchanged content are fast (`analysis_cache_hits` in the response).
 
 For compact synthesis on large digests (`limit: 50..200`), set `include_summary: false`: `include_item_entities` already defaults to `false` (groups carry headline/link/timestamp metadata plus group-level `top_entities` without per-item entity arrays — set `include_item_entities: true` only when per-item entity spans are needed).
@@ -100,7 +102,7 @@ For compact synthesis on large digests (`limit: 50..200`), set `include_summary:
 
 ### Topic-Filtered Briefing (`only_categories`)
 
-When the user asks for **one specific topic** across many feeds (e.g. *"morning political news"* or *"AI updates"*), **do not** pull 100+ mixed items via `get_digest` and filter them in your context window. Instead, pass **3–6 competing `categories`** to `group_digest` (never a single category alone, which softmaxes to `1.0` on every item) and set `only_categories` to return only the matching bucket(s). The full multi-category analysis stays cached in SQLite, so follow-up topic slices are instant cache hits:
+When the user asks for **one specific topic** across many feeds (e.g. *"morning political news"* or *"AI updates"*), **do not** pull 100+ mixed items via `get_digest` and filter them in your context window. Instead, pass **3–6 competing `categories`** to `group_digest` (never a single category alone, which softmaxes to `1.0` on every item) and set `only_categories` to return only the matching bucket(s). The full multi-category analysis stays cached in SQLite, so follow-up topic slices are instant cache hits. Do not add `feed_type` to this pattern: tagged feeds span multiple types (an AI-tagged feed may be `atom`, not `rss`), so a `feed_type` filter silently misses them. Example:
 
 ```json
 {

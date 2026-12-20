@@ -1,9 +1,9 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clap::Parser;
 use rmcp::ServiceExt;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use syndicrate::clients::apple::ApplePodcastsClient;
 use syndicrate::clients::feed::ReqwestFeedFetcher;
@@ -53,6 +53,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|v| v.eq_ignore_ascii_case("http"))
             .unwrap_or(false)
     };
+    info!(
+        transport = if use_http { "http" } else { "stdio" },
+        log_format = %config.log_format,
+        http_timeout_secs = config.http_timeout_secs,
+        max_response_bytes = config.max_response_bytes,
+        freshness_ttl_secs = config.freshness_ttl_secs,
+        retention_days = config.retention_days,
+        sweep_interval_secs = config.sweep_interval_secs,
+        enforce_ssrf_guard = config.enforce_ssrf_guard,
+        ner_enabled = config.ner_url.is_some(),
+        otlp_enabled = config.otlp_endpoint.is_some(),
+        "configuration loaded"
+    );
 
     let telemetry = Arc::new(Telemetry::new(config.otlp_endpoint.is_some()));
     let store = Store::open(&config.db_path)?;
@@ -152,9 +165,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ticker.tick().await;
             loop {
                 ticker.tick().await;
-                let _ = export_telemetry
+                let export_start = Instant::now();
+                let exported = export_telemetry
                     .export_otlp(&export_client, &otlp_endpoint)
                     .await;
+                debug!(
+                    duration_ms = export_start.elapsed().as_millis() as u64,
+                    exported, "otlp export completed"
+                );
             }
         });
     }

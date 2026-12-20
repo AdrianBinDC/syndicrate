@@ -20,7 +20,7 @@ use rmcp::{tool, tool_handler, tool_router, ErrorData, RoleServer, ServerHandler
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use tracing::info;
+use tracing::{info, warn};
 
 use crate::error::{Result as AppResult, SyndicrateError};
 use crate::ner::GroupedDigestResponse;
@@ -30,7 +30,7 @@ use crate::service::{
 };
 use crate::skills::SkillRegistry;
 use crate::store::{DigestItem, FeedRecord, PurgeSummary, SearchSort, UpdateFeedPatch};
-use crate::telemetry::TelemetrySnapshot;
+use crate::telemetry::{TelemetrySnapshot, SLOW_OP_WARN_MS};
 
 const DEFAULT_DIGEST_SUMMARY_MAX_CHARS: usize = 280;
 
@@ -115,14 +115,6 @@ pub struct PreviewFeedArgs {
     /// Include full article/episode `content_text` on returned items (default: false, returning compact metadata and `summary`).
     #[serde(default)]
     pub include_content: bool,
-    /// Include per-item `entities` arrays on each returned item (default: false for compact payloads; group-level `top_entities` is always included). Set to true when per-item entity spans are needed.
-    #[serde(default)]
-    pub include_item_entities: bool,
-    /// Optional subset of `categories` to retain in the returned `groups` (case-insensitive match). Pass 3-6 competing `categories` so the classifier separates topics cleanly, then use `only_categories` to return only the topic(s) you want (dramatically reducing payload size).
-    pub only_categories: Option<Vec<String>>,
-    /// Include the `Uncategorized` fallback group in category mode (default: true). Set to false to omit items that did not match any category.
-    #[serde(default = "default_true")]
-    pub include_uncategorized: bool,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -145,20 +137,15 @@ pub struct ReadFeedArgs {
     /// Bypass freshness cache and PodcastIndex to fetch the feed URL directly with conditional ETag/Last-Modified (default: false). Use when checking for a newly published episode before PodcastIndex has crawled it.
     #[serde(default)]
     pub direct: bool,
+    /// When true (and neither force_refresh nor direct is set), return cached items immediately if present and refresh stale feeds asynchronously in the background (stale-while-revalidate; default: false).
+    #[serde(default)]
+    pub background_refresh: bool,
     /// Include item `summary` text on returned items (default: true). Set to false for compact headline/link/timestamp listings.
     #[serde(default = "default_true")]
     pub include_summary: bool,
     /// Include full article/episode `content_text` on returned items (default: false, returning compact metadata and `summary`).
     #[serde(default)]
     pub include_content: bool,
-    /// Include per-item `entities` arrays on each returned item (default: false for compact payloads; group-level `top_entities` is always included). Set to true when per-item entity spans are needed.
-    #[serde(default)]
-    pub include_item_entities: bool,
-    /// Optional subset of `categories` to retain in the returned `groups` (case-insensitive match). Pass 3-6 competing `categories` so the classifier separates topics cleanly, then use `only_categories` to return only the topic(s) you want (dramatically reducing payload size).
-    pub only_categories: Option<Vec<String>>,
-    /// Include the `Uncategorized` fallback group in category mode (default: true). Set to false to omit items that did not match any category.
-    #[serde(default = "default_true")]
-    pub include_uncategorized: bool,
 }
 
 #[derive(Debug, Deserialize, Default, JsonSchema)]
@@ -191,21 +178,13 @@ pub struct DigestArgs {
     /// Include full article/episode `content_text` on returned items (default: false, returning compact metadata and `summary`).
     #[serde(default)]
     pub include_content: bool,
-    /// Include per-item `entities` arrays on each returned item (default: false for compact payloads; group-level `top_entities` is always included). Set to true when per-item entity spans are needed.
-    #[serde(default)]
-    pub include_item_entities: bool,
-    /// Optional subset of `categories` to retain in the returned `groups` (case-insensitive match). Pass 3-6 competing `categories` so the classifier separates topics cleanly, then use `only_categories` to return only the topic(s) you want (dramatically reducing payload size).
-    pub only_categories: Option<Vec<String>>,
-    /// Include the `Uncategorized` fallback group in category mode (default: true). Set to false to omit items that did not match any category.
-    #[serde(default = "default_true")]
-    pub include_uncategorized: bool,
 }
 
 #[derive(Debug, Deserialize, Default, JsonSchema)]
 pub struct GroupDigestArgs {
     /// Optional tag filter (e.g. "tech" or "podcasts").
     pub tag: Option<String>,
-    /// Optional feed type filter ("rss", "atom", "json", or "podcast").
+    /// Optional feed type filter ("rss", "atom", "json", or "podcast"). Tagged feeds often span multiple types (e.g. an AI-tagged feed may be atom, not rss), so omit feed_type unless intentionally excluding a type (e.g. podcasts).
     pub feed_type: Option<String>,
     /// Only include items published on or after this RFC3339 timestamp (supports timezone offsets), "YYYY-MM-DD" date, Unix seconds, or relative window like "24h" / "7d" (default: "24h").
     pub since: Option<String>,
@@ -555,23 +534,43 @@ impl SyndicrateServer {
                 let payload_bytes = serde_json::to_vec(&val)
                     .map_err(|e| ErrorData::internal_error(e.to_string(), None))?
                     .len();
-                info!(
-                    tool = tool_name,
-                    duration_ms = elapsed_ms,
-                    payload_bytes,
-                    is_error = false,
-                    "mcp tool call"
-                );
+                if elapsed_ms >= SLOW_OP_WARN_MS {
+                    warn!(
+                        tool = tool_name,
+                        duration_ms = elapsed_ms,
+                        payload_bytes,
+                        is_error = false,
+                        "mcp tool call"
+                    );
+                } else {
+                    info!(
+                        tool = tool_name,
+                        duration_ms = elapsed_ms,
+                        payload_bytes,
+                        is_error = false,
+                        "mcp tool call"
+                    );
+                }
                 Ok(Json(val))
             }
             Err(err) => {
-                info!(
-                    tool = tool_name,
-                    duration_ms = elapsed_ms,
-                    payload_bytes = 0usize,
-                    is_error = true,
-                    "mcp tool call"
-                );
+                if elapsed_ms >= SLOW_OP_WARN_MS {
+                    warn!(
+                        tool = tool_name,
+                        duration_ms = elapsed_ms,
+                        payload_bytes = 0usize,
+                        is_error = true,
+                        "mcp tool call"
+                    );
+                } else {
+                    info!(
+                        tool = tool_name,
+                        duration_ms = elapsed_ms,
+                        payload_bytes = 0usize,
+                        is_error = true,
+                        "mcp tool call"
+                    );
+                }
                 Err(err.into())
             }
         }
@@ -795,7 +794,7 @@ impl SyndicrateServer {
             validate_time_range(since, until)?;
             let mut resp = self
                 .service
-                .read_feed_with_options(
+                .read_feed_with_full_options(
                     args.feed_id,
                     args.limit,
                     args.offset,
@@ -803,6 +802,7 @@ impl SyndicrateServer {
                     until,
                     args.force_refresh,
                     args.direct,
+                    args.background_refresh,
                 )
                 .await?;
             if !args.include_content || !args.include_summary {
@@ -907,7 +907,7 @@ impl SyndicrateServer {
     #[tool(
         name = "group_digest",
         title = "Filter & Group News Digest by Topic or Story",
-        description = "PREFERRED for topic news briefings (e.g. politics, AI, security, markets) or story clustering across feeds in ONE call — filters and groups recent items server-side via local GPU NER using 3-6 competing categories + only_categories (much faster and smaller than list_feeds/get_digest/read_feed). Returns groups with `label`, `grouping_basis`, `item_count`, `top_entities`, and grouped items, cached in SQLite. Always pass 3-6 competing `categories` (never a single label alone) with optional `only_categories` and `include_uncategorized=false`, or omit `categories` for entity clustering. Caps summaries at 280 chars (summary_max_chars=0 for full), omits content_text and per-item entities by default (include_item_entities=true or include_content=true to opt in, include_summary=false for headlines), and supports background_refresh=true. Requires SYNDICRATE_NER_URL.",
+        description = "PREFERRED for topic news briefings (e.g. politics, AI, security, markets) or story clustering across feeds in ONE call — filters and groups recent items server-side via local GPU NER using 3-6 competing categories + only_categories (much faster and smaller than list_feeds/get_digest/read_feed). Returns groups with `label`, `grouping_basis`, `item_count`, `top_entities`, and grouped items, cached in SQLite. Always pass 3-6 competing `categories` (never a single label alone) with optional `only_categories` and `include_uncategorized=false` for topic sub-bucketing; to group items by STORY (one event across many feeds), omit `categories` and use entity clustering, since single-label category mode splits one story across buckets. Caps summaries at 280 chars (summary_max_chars=0 for full), omits content_text and per-item entities by default (include_item_entities=true or include_content=true to opt in, include_summary=false for headlines), and supports background_refresh=true. Omit `feed_type` unless intentionally excluding a type (tagged feeds span multiple types). Requires SYNDICRATE_NER_URL.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
