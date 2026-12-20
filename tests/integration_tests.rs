@@ -2265,6 +2265,8 @@ async fn get_digest_emits_mcp_progress_notifications_for_stale_feeds() {
     let recorder = RecordingProgressClient::default();
     let client = recorder.clone().serve(client_io).await.unwrap();
 
+    // Progress notifications only fire on the blocking refresh path, so
+    // opt out of the background_refresh default for this test.
     let handle = client
         .send_cancellable_request(
             ClientRequest::CallToolRequest(Request::new(
@@ -2876,6 +2878,163 @@ async fn pagination_metadata_total_and_has_more_across_digest_read_and_search() 
     assert_eq!(search_past["count"], 0);
     assert_eq!(search_past["total"], 5);
     assert_eq!(search_past["has_more"], false);
+
+    drop(client);
+    let _ = server_handle.await;
+}
+#[tokio::test]
+async fn read_feed_historical_until_skips_network_refresh_and_supports_background_refresh() {
+    let mock_server = MockServer::start().await;
+    let apple_server = MockServer::start().await;
+    let clock = Arc::new(AtomicI64::new(1_700_000_000));
+
+    let feed_url = format!("{}/history.xml", mock_server.uri());
+    let feed_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>History Cast</title>
+    <link>https://history.example.com</link>
+    <item>
+      <guid>hist-1</guid>
+      <title>Old Episode</title>
+      <pubDate>Tue, 14 Nov 2023 18:00:00 GMT</pubDate>
+    </item>
+  </channel>
+</rss>"#;
+
+    Mock::given(method("GET"))
+        .and(path("/history.xml"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(feed_xml))
+        .expect(3)
+        .mount(&mock_server)
+        .await;
+
+    let (svc, _tel) = build_test_service(
+        None,
+        apple_server.uri(),
+        false,
+        1_000_000,
+        Arc::clone(&clock),
+    );
+
+    let feed = svc
+        .create_feed(
+            feed_url,
+            Some("History Cast".into()),
+            vec![],
+            Some(60),
+            true,
+        )
+        .await
+        .unwrap();
+
+    // Advance clock well past freshness TTL (10 hours later).
+    clock.store(1_700_036_000, Ordering::SeqCst);
+
+    // Closed historical window strictly before last_fetched_at - 3600s -> must NOT hit network.
+    let hist = svc
+        .read_feed_with_full_options(
+            feed.id,
+            10,
+            0,
+            None,
+            Some(1_700_000_000 - 7_200),
+            false,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(hist.from_cache);
+    assert!(!hist.not_modified);
+    assert_eq!(hist.items.len(), 1);
+    assert_eq!(svc.stats().await.unwrap().network.fetches, 1);
+
+    // background_refresh=true on stale feed with cached items returns immediately from cache.
+    let bg = svc
+        .read_feed_with_full_options(feed.id, 10, 0, None, None, false, false, true)
+        .await
+        .unwrap();
+    assert!(bg.from_cache);
+    assert_eq!(bg.items.len(), 1);
+
+    // Allow background task to finish cleanly.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(svc.stats().await.unwrap().network.fetches, 2);
+
+    // Explicit force_refresh=true on a historical window STILL refreshes.
+    let forced = svc
+        .read_feed_with_full_options(
+            feed.id,
+            10,
+            0,
+            None,
+            Some(1_700_000_000 - 7_200),
+            true,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(!forced.from_cache);
+    assert_eq!(svc.stats().await.unwrap().network.fetches, 3);
+}
+
+#[tokio::test]
+async fn tool_schemas_exclude_stray_group_digest_fields() {
+    let apple_server = MockServer::start().await;
+    let clock = Arc::new(AtomicI64::new(1_700_000_000));
+    let (service, _tel) = build_test_service(None, apple_server.uri(), false, 1_000_000, clock);
+    let server = SyndicrateServer::new(service);
+
+    use rmcp::ServiceExt as RmcpServiceExt;
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let server_handle = tokio::spawn(async move {
+        let running = server.serve(server_io).await.unwrap();
+        let _ = running.waiting().await;
+    });
+
+    let client = ().serve(client_io).await.unwrap();
+    let tools = client.list_all_tools().await.unwrap();
+
+    let find_props = |name: &str| {
+        let tool = tools.iter().find(|t| t.name == name).unwrap();
+        let props = tool
+            .input_schema
+            .get("properties")
+            .and_then(|v| v.as_object())
+            .unwrap();
+        props.keys().cloned().collect::<Vec<_>>()
+    };
+
+    let stray = [
+        "include_item_entities",
+        "only_categories",
+        "include_uncategorized",
+    ];
+    for tool_name in ["preview_feed", "read_feed", "get_digest"] {
+        let keys = find_props(tool_name);
+        for field in stray {
+            assert!(
+                !keys.iter().any(|k| k == field),
+                "tool {tool_name} should not expose stray field {field}, got {keys:?}"
+            );
+        }
+    }
+
+    let read_keys = find_props("read_feed");
+    assert!(
+        read_keys.iter().any(|k| k == "background_refresh"),
+        "read_feed should expose background_refresh, got {read_keys:?}"
+    );
+
+    let group_keys = find_props("group_digest");
+    for field in stray {
+        assert!(
+            group_keys.iter().any(|k| k == field),
+            "group_digest must keep {field}, got {group_keys:?}"
+        );
+    }
 
     drop(client);
     let _ = server_handle.await;

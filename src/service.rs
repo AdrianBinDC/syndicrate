@@ -28,6 +28,7 @@ use crate::telemetry::{Telemetry, TelemetrySnapshot, SLOW_OP_WARN_MS};
 
 const MAX_CONCURRENT_DIGEST_REFRESHES: usize = 16;
 const PODCASTINDEX_INCREMENTAL_OVERLAP_SECS: i64 = 86_400;
+const HISTORICAL_UNTIL_MARGIN_SECS: i64 = 3_600;
 
 pub type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
 
@@ -591,6 +592,33 @@ impl SyndicrateService {
         force_refresh: bool,
         direct: bool,
     ) -> Result<ReadFeedResponse> {
+        self.read_feed_with_full_options(
+            feed_id,
+            limit,
+            offset,
+            since,
+            until,
+            force_refresh,
+            direct,
+            false,
+        )
+        .await
+    }
+
+    /// Read paginated items for a feed with optional `direct` origin RSS bypass
+    /// and stale-while-revalidate `background_refresh`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn read_feed_with_full_options(
+        &self,
+        feed_id: i64,
+        limit: usize,
+        offset: usize,
+        since: Option<i64>,
+        until: Option<i64>,
+        force_refresh: bool,
+        direct: bool,
+        background_refresh: bool,
+    ) -> Result<ReadFeedResponse> {
         let start = Instant::now();
         self.maybe_evict_expired().await?;
 
@@ -602,17 +630,81 @@ impl SyndicrateService {
         let is_fresh = feed
             .last_fetched_at
             .is_some_and(|ts| now.saturating_sub(ts) < ttl);
+        let covered_by_history = until.is_some_and(|u| {
+            feed.last_fetched_at
+                .is_some_and(|ts| ts >= u.saturating_add(HISTORICAL_UNTIL_MARGIN_SECS))
+        });
 
         let should_refresh = force_refresh || direct;
         let (from_cache, not_modified, stale_fallback) = if !should_refresh && is_fresh {
             self.telemetry.record_cache_hit();
             debug!(feed_id, "read_feed served from fresh cache");
             (true, false, false)
+        } else if !should_refresh && covered_by_history {
+            self.telemetry.record_cache_hit();
+            debug!(feed_id, "read_feed served from historical cache");
+            (true, false, false)
+        } else if !should_refresh && background_refresh {
+            let has_cached = self
+                .run_store(move |store| {
+                    Ok(!store.list_items(feed_id, 1, 0, None, None)?.is_empty())
+                })
+                .await?;
+            self.telemetry.record_cache_miss();
+            if has_cached {
+                let svc = self.clone();
+                let bg_feed = feed.clone();
+                tokio::spawn(async move {
+                    if let Err(err) = svc.refresh_feed_with_options(&bg_feed, false).await {
+                        warn!(
+                            feed_id = bg_feed.id,
+                            error = %err,
+                            "background read_feed refresh failed"
+                        );
+                    }
+                });
+                info!(feed_id, "read_feed queued background refresh");
+                (true, false, false)
+            } else {
+                let outcome = self.refresh_feed_with_options(&feed, false).await?;
+                info!(
+                    feed_id,
+                    provider = outcome.provider,
+                    not_modified = outcome.not_modified,
+                    fetch_ms = outcome.fetch_ms,
+                    parse_ms = outcome.parse_ms,
+                    store_ms = outcome.store_ms,
+                    items_upserted = outcome.items_upserted,
+                    total_ms = outcome.total_ms,
+                    "read_feed refreshed"
+                );
+                if outcome.not_modified {
+                    (true, true, false)
+                } else {
+                    (false, false, false)
+                }
+            }
         } else {
             self.telemetry.record_cache_miss();
             match self.refresh_feed_with_options(&feed, direct).await {
-                Ok(RefreshOutcome::NotModified) => (true, true, false),
-                Ok(RefreshOutcome::Updated) => (false, false, false),
+                Ok(outcome) => {
+                    info!(
+                        feed_id,
+                        provider = outcome.provider,
+                        not_modified = outcome.not_modified,
+                        fetch_ms = outcome.fetch_ms,
+                        parse_ms = outcome.parse_ms,
+                        store_ms = outcome.store_ms,
+                        items_upserted = outcome.items_upserted,
+                        total_ms = outcome.total_ms,
+                        "read_feed refreshed"
+                    );
+                    if outcome.not_modified {
+                        (true, true, false)
+                    } else {
+                        (false, false, false)
+                    }
+                }
                 Err(err) => {
                     // If we already have cached items, serve stale cache gracefully on transient network failure.
                     let has_cached = self
@@ -1641,7 +1733,15 @@ impl SyndicrateService {
                         "feed refreshed via podcastindex"
                     );
                 }
-                Some(RefreshOutcome::Updated)
+                Some(RefreshOutcome {
+                    provider,
+                    not_modified: false,
+                    fetch_ms,
+                    parse_ms,
+                    store_ms,
+                    total_ms,
+                    items_upserted: upserted,
+                })
             }
             Err(err) => {
                 warn!(
@@ -1751,7 +1851,15 @@ impl SyndicrateService {
                         "feed unchanged (HTTP 304)"
                     );
                 }
-                Ok(RefreshOutcome::NotModified)
+                Ok(RefreshOutcome {
+                    provider,
+                    not_modified: true,
+                    fetch_ms,
+                    parse_ms,
+                    store_ms,
+                    total_ms,
+                    items_upserted: 0,
+                })
             }
             FeedFetchOutcome::Fetched {
                 body,
@@ -1823,13 +1931,26 @@ impl SyndicrateService {
                         "feed refreshed"
                     );
                 }
-                Ok(RefreshOutcome::Updated)
+                Ok(RefreshOutcome {
+                    provider,
+                    not_modified: false,
+                    fetch_ms,
+                    parse_ms,
+                    store_ms,
+                    total_ms,
+                    items_upserted: upserted,
+                })
             }
         }
     }
 }
 
-enum RefreshOutcome {
-    NotModified,
-    Updated,
+struct RefreshOutcome {
+    provider: &'static str,
+    not_modified: bool,
+    fetch_ms: u64,
+    parse_ms: u64,
+    store_ms: u64,
+    total_ms: u64,
+    items_upserted: usize,
 }
